@@ -1,7 +1,7 @@
 //@name imagine
-//@display-name 💠 이매진 v5.125.11
+//@display-name 💠 이매진 v5.125.12
 //@api 3.0
-//@version 5.125.11
+//@version 5.125.12
 //@update-url https://raw.githubusercontent.com/daelar99-rgb/imagine/main/imagine.js
 //@link https://github.com/daelar99-rgb/imagine 깃허브
 //@arg nai_api_key string NovelAI API 키 (pst- 로 시작하는 영구 토큰)
@@ -12,7 +12,7 @@
     'use strict';
     const api = typeof Risuai !== 'undefined' ? Risuai : risuai;
     const LOG = '[이매진]';
-    const VERSION = '5.125.11';
+    const VERSION = '5.125.12';
     const CLOUD_D = 'M6 18.25A3.5 3.5 0 1 1 6.03 11.25A5 5 0 0 1 15.4 8.37A5 5 0 1 1 16.5 18.25Z';
     const CLOUD_D_LOW = 'M6 18.75A3.5 3.5 0 1 1 6.03 11.75A5 5 0 0 1 15.4 8.87A5 5 0 1 1 16.5 18.75Z';
     const cloudArt = (id, d = CLOUD_D) => `<defs><linearGradient id="${id}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#9ad8ff"/><stop offset=".5" stop-color="#c3a6ff"/><stop offset="1" stop-color="#ffb3dc"/></linearGradient></defs>`
@@ -3034,14 +3034,23 @@ Rules
         return await firstImage(finalImg);
     }
 
-    const DBW_MSG = '리수에서 이매진의 데이터 수정 권한이 거부되어 있어 그림을 답변에 넣을 수 없습니다. 리수 설정 › 플러그인에서 이매진의 「권한 응답 초기화」를 누른 뒤 다시 그리고, 권한을 묻는 창이 뜨면 「예」를 눌러 주세요. 그 버튼이 없으면 리수를 새로 고친 뒤 다시 그려 주세요.';
+    const DBW_MSG = '리수에서 이매진의 데이터 수정 권한이 거부되어 있어 그림을 답변에 넣을 수 없습니다. 리수 페이지를 새로 고친 뒤 다시 그리고, 권한을 묻는 창이 뜨면 「예」를 눌러 주세요. 포켓리수라면 새로 고치기 전에 설정 › 플러그인에서 이매진 줄의 ⋮ 메뉴를 열어 「권한 응답 초기화」를 먼저 눌러 주세요.';
     const DBW_JUST_MSG = '리수가 방금 데이터 수정 권한을 물어서 이번 저장은 들어가지 않았습니다. 한 번 더 해 주세요.';
-    let dbwGate = null;
+    let dbwGate = false;
+    let dbwGranted = false;
     async function hasDbwGate() {
-        if (dbwGate !== null) return dbwGate;
-        try { await api.createInlay(0); dbwGate = true; }
-        catch (error) { dbwGate = /Uint8Array|data URI/i.test(String(error?.message ?? error ?? '')); }
-        return dbwGate;
+        if (dbwGate) return true;
+        let gate = false;
+        try { await api.createInlay(0); gate = true; }
+        catch (error) { gate = /Uint8Array|data URI/i.test(String(error?.message ?? error ?? '')); }
+        if (!gate) {
+            try { await api.setDatabaseLite(null); gate = true; }
+            catch (error) {
+                if (dbwJust(error)) gate = dbwGranted = true;
+            }
+        }
+        if (gate) dbwGate = true;
+        return gate;
     }
     let dbwAsk = null;
     function dbWriteOk() {
@@ -3049,7 +3058,9 @@ Rules
             let r;
             try { r = await api.requestPluginPermission('dbWrite'); } catch (error) { console.warn(LOG, 'dbWrite ask', error); return null; }
             if (r === true) return true;
-            return await hasDbwGate() ? false : null;
+            if (!await hasDbwGate()) return null;
+            if (dbwGranted) { dbwGranted = false; return true; }
+            return false;
         })().finally(() => { dbwAsk = null; });
     }
     const dbwJust = error => !!error?.dbwJust || /dbWrite permission was just granted/i.test(String(error?.message ?? error ?? ''));
