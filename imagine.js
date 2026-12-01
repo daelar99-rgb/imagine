@@ -1,7 +1,7 @@
 //@name imagine
-//@display-name 💠 이매진 v5.125.10
+//@display-name 💠 이매진 v5.125.11
 //@api 3.0
-//@version 5.125.10
+//@version 5.125.11
 //@update-url https://raw.githubusercontent.com/daelar99-rgb/imagine/main/imagine.js
 //@link https://github.com/daelar99-rgb/imagine 깃허브
 //@arg nai_api_key string NovelAI API 키 (pst- 로 시작하는 영구 토큰)
@@ -12,7 +12,7 @@
     'use strict';
     const api = typeof Risuai !== 'undefined' ? Risuai : risuai;
     const LOG = '[이매진]';
-    const VERSION = '5.125.10';
+    const VERSION = '5.125.11';
     const CLOUD_D = 'M6 18.25A3.5 3.5 0 1 1 6.03 11.25A5 5 0 0 1 15.4 8.37A5 5 0 1 1 16.5 18.25Z';
     const CLOUD_D_LOW = 'M6 18.75A3.5 3.5 0 1 1 6.03 11.75A5 5 0 0 1 15.4 8.87A5 5 0 1 1 16.5 18.75Z';
     const cloudArt = (id, d = CLOUD_D) => `<defs><linearGradient id="${id}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#9ad8ff"/><stop offset=".5" stop-color="#c3a6ff"/><stop offset="1" stop-color="#ffb3dc"/></linearGradient></defs>`
@@ -3034,9 +3034,40 @@ Rules
         return await firstImage(finalImg);
     }
 
+    const DBW_MSG = '리수에서 이매진의 데이터 수정 권한이 거부되어 있어 그림을 답변에 넣을 수 없습니다. 리수 설정 › 플러그인에서 이매진의 「권한 응답 초기화」를 누른 뒤 다시 그리고, 권한을 묻는 창이 뜨면 「예」를 눌러 주세요. 그 버튼이 없으면 리수를 새로 고친 뒤 다시 그려 주세요.';
+    const DBW_JUST_MSG = '리수가 방금 데이터 수정 권한을 물어서 이번 저장은 들어가지 않았습니다. 한 번 더 해 주세요.';
+    let dbwGate = null;
+    async function hasDbwGate() {
+        if (dbwGate !== null) return dbwGate;
+        try { await api.createInlay(0); dbwGate = true; }
+        catch (error) { dbwGate = /Uint8Array|data URI/i.test(String(error?.message ?? error ?? '')); }
+        return dbwGate;
+    }
+    let dbwAsk = null;
+    function dbWriteOk() {
+        return dbwAsk ??= (async () => {
+            let r;
+            try { r = await api.requestPluginPermission('dbWrite'); } catch (error) { console.warn(LOG, 'dbWrite ask', error); return null; }
+            if (r === true) return true;
+            return await hasDbwGate() ? false : null;
+        })().finally(() => { dbwAsk = null; });
+    }
+    const dbwJust = error => !!error?.dbwJust || /dbWrite permission was just granted/i.test(String(error?.message ?? error ?? ''));
+    const dbwKo = error => dbwJust(error) ? Object.assign(new Error(DBW_JUST_MSG), { dbwJust: true }) : error;
+    async function setCharAt(ci, char) { try { return await api.setCharacterToIndex(ci, char); } catch (error) { throw dbwKo(error); } }
+    async function setChatAt(ci, chi, chat) { try { return await api.setChatToIndex(ci, chi, chat); } catch (error) { throw dbwKo(error); } }
+    async function grantRetry(fn) {
+        try { return await fn(); } catch (error) {
+            if (!dbwJust(error)) throw error;
+            console.warn(LOG, 'dbWrite just granted, write again');
+            return await fn();
+        }
+    }
+
     async function callNai(body, stopped = () => st.busy?.stop, onStep = null) {
         const key = await naiKey();
         if (!key) throw new Error('NAI 키가 없습니다. 패널의 삽화 › 준비에서 넣어 주세요.');
+        if (await dbWriteOk() === false) throw new Error(DBW_MSG + ' (Anlas 는 쓰지 않았습니다.)');
         if (onStep && !naiStreamOff) {
             const img = await naiStream(key, body, stopped, onStep);
             if (img) return img;
@@ -3372,7 +3403,7 @@ Rules
             if (!chat || chatKeyOf(chat, got.chi) !== chatKeyOf(got.chat, got.chi)) return;
             if (chat.isStreaming) { await sleep(2000); continue; }
             writeStateInto(chat, mergeState(readState(chat), base, state), cast);
-            await api.setChatToIndex(o.ci, got.chi, chat);
+            await setChatAt(o.ci, got.chi, chat);
             if (ui.root?.isConnected) await refreshView().catch(() => {});
             return;
         }
@@ -3417,7 +3448,7 @@ Rules
             const name = TALK_PRE + uid();
             char.additionalAssets ??= [];
             char.additionalAssets.push([name, path, ext]);
-            await api.setCharacterToIndex(o.ci, char);
+            await setCharAt(o.ci, char);
             return name;
         } catch (error) {
             console.warn(LOG, 'talk asset add', error);
@@ -3446,7 +3477,7 @@ Rules
             const before = char.additionalAssets.length;
             char.additionalAssets = char.additionalAssets.filter(a => !isTalkAsset(a?.[0]) || keep.has(a?.[1]) || now - talkAssetAt(a[0]) < TALK_FRESH);
             const n = before - char.additionalAssets.length;
-            if (n) await api.setCharacterToIndex(ci, char);
+            if (n) await setCharAt(ci, char);
             return n;
         });
     }
@@ -3951,15 +3982,15 @@ ${t.user}` : null;
         const oldNames = new Set(job.only ? [job.only] : (recs[recIdOf(job.chatKey, key)]?.images ?? []).map(x => x.name));
         const isChar = char0.type !== 'group';
         const put = isChar && out.length > 0;
-        if (isChar) {
+        if (isChar) await grantRetry(async () => {
             const char = await api.getCharacterFromIndex(job.ci);
             if (char && char.chaId === char0.chaId) {
                 char.additionalAssets ??= [];
                 for (const o of out) char.additionalAssets.push([o.name, o.path, o.ext]);
                 putVars(char);
-                await api.setCharacterToIndex(job.ci, char);
+                await setCharAt(job.ci, char);
             }
-        }
+        });
         const want = put ? out.map(o => o.name) : [];
         const gone = [...oldNames].filter(n => !want.some(w => w.toLowerCase() === n.toLowerCase()));
         const landed = m => want.every(n => hasName(m.data, n)) && gone.every(n => !hasName(m.data, n));
@@ -3983,12 +4014,12 @@ ${t.user}` : null;
             apply(chat.message[i]);
             spot = { idx: i, key: msgKeyOf(chat.message[i], i, chat.message), hash: blkHash(chat.message[i]) };
             if (state && i === lastBotIndex(chat)) writeStateInto(chat, mergeState(readState(chat), stateBase, state, false, re), cast);
-            await api.setChatToIndex(job.ci, job.chi, chat);
+            await setChatAt(job.ci, job.chi, chat);
             if (put && scroll) void scrollAfterDraw(want, i, scroll);
             return true;
         };
         let first = false, writeErr = null;
-        try { first = await write(); } catch (error) { writeErr = error; }
+        try { first = await grantRetry(write); } catch (error) { writeErr = error; }
         const lost = !first;
         let ok = first;
         let reverted = false;
@@ -4005,7 +4036,7 @@ ${t.user}` : null;
                 reverted = true;
                 if (t === waits.length - 1 && waits.length > COMMIT_CHECKS.length) break;
                 console.warn(LOG, `commit reverted by Risu, write again (${t + 1}/${COMMIT_CHECKS.length})`);
-                try { await write(); } catch (error) { console.warn(LOG, 'commit rewrite', error); }
+                try { await grantRetry(write); } catch (error) { console.warn(LOG, 'commit rewrite', error); }
                 if (t === waits.length - 1) waits.push(400);
             }
         }
@@ -4018,14 +4049,17 @@ ${t.user}` : null;
                 const out2 = new Set(names.map(n => n.toLowerCase()).filter(n => !used.has(n)));
                 const before = (char.additionalAssets ?? []).length;
                 char.additionalAssets = (char.additionalAssets ?? []).filter(a => !out2.has(ncLow(a)));
-                if (char.additionalAssets.length !== before) await api.setCharacterToIndex(job.ci, char);
+                if (char.additionalAssets.length !== before) await setCharAt(job.ci, char);
             };
-            if (!ok && want.length) await drop(want)();
+            if (!ok && want.length) await grantRetry(drop(want));
             else if (ok && !reverted && gone.length && !st.set.undo) setTimeout(() => { inQueue(drop(gone)).catch(error => console.warn(LOG, 'drop old', error)); }, DROP_LATER);
         }
         if (writeErr) throw writeErr;
         if (lost) throw new Error('그림을 넣을 답변을 찾지 못했습니다. 그리는 사이에 답변이나 채팅이 지워졌거나 옮겨졌습니다.');
-        if (!ok) throw new Error('그림을 답변에 넣었지만 리수가 답변을 예전 글로 되돌렸습니다. 답변이 끝난 뒤 다시 눌러 주세요.');
+        if (!ok) {
+            if (await dbWriteOk() === false) throw new Error(DBW_MSG);
+            throw new Error('그림을 답변에 넣었지만 리수가 답변을 예전 글로 되돌렸습니다. 답변이 끝난 뒤 다시 눌러 주세요.');
+        }
         return spot;
     }
 
@@ -4041,7 +4075,7 @@ ${t.user}` : null;
         if (chat && i >= 0 && (!rec.chat || chatKeyOf(chat, v.chi) === rec.chat)) {
             const m = chat.message[i];
             m.data = String(m.data ?? '').replace(TAG_RE, tag => [...names].some(n => hasName(tag, n)) ? '' : tag).replace(/\s+$/, '');
-            await api.setChatToIndex(v.ci, v.chi, chat);
+            await setChatAt(v.ci, v.chi, chat);
         }
         for (const x of [...(rec.images ?? []), ...held]) dropThumb(x.path);
         if (!rec.group) {
@@ -4050,7 +4084,7 @@ ${t.user}` : null;
                 const used = ncUsed(char);
                 const before = (char.additionalAssets ?? []).length;
                 char.additionalAssets = (char.additionalAssets ?? []).filter(a => !names.has(ncLow(a)) || used.has(ncLow(a)));
-                if (char.additionalAssets.length !== before) await api.setCharacterToIndex(v.ci, char);
+                if (char.additionalAssets.length !== before) await setCharAt(v.ci, char);
             }
         }
         const recs = await loadRecs(v.chaId);
@@ -5352,7 +5386,7 @@ Output a single JSON object only:
         }
         if (!n && job.unsafe) throw new Error('고른 그림 자리를 안전하게 숨길 수 없어 봇을 바꾸지 않았습니다.');
         if (!n) throw new Error('그사이 봇의 정규식 · 트리거가 바뀌어 저장하지 않았습니다. 다시 눌러 주세요.');
-        await api.setCharacterToIndex(job.ci, char);
+        await setCharAt(job.ci, char);
         await save('nc:hide:' + job.chaId, { at: Date.now(), backup });
         return n;
     }
@@ -5378,7 +5412,7 @@ Output a single JSON object only:
                     const fx = t?.effect?.[0];
                     if (fx) fix(fx.code, x => { fx.code = x; });
                 }
-                if (k) await api.setCharacterToIndex(v.ci, char);
+                if (k) await setCharAt(v.ci, char);
                 return { k, left };
             });
             let n = r.k;
@@ -8499,7 +8533,7 @@ details.joined pre{max-height:260px;overflow:auto;margin:6px 0 0;padding:10px 12
                 if (!chat || chatKeyOf(chat, v.chi) !== v.chatKey) return;
                 const lv = liveView(v), mine = JSON.parse(JSON.stringify(liveState(v)));
                 writeStateInto(chat, mergeState(readState(chat), lv.stateBase ?? {}, mine, true), v.cast);
-                await api.setChatToIndex(v.ci, v.chi, chat);
+                await setChatAt(v.ci, v.chi, chat);
                 lv.stateBase = mine;
             } catch (error) {
                 console.warn(LOG, 'state', error);
@@ -10064,7 +10098,7 @@ Return JSON only: {"kind":""}`;
             if (chat?.isStreaming) late = true;
             else if (mine) {
                 const fresh = await api.getCharacterFromIndex(curIdx);
-                if (fresh?.chaId === curId && putVars(fresh)) await api.setCharacterToIndex(curIdx, fresh);
+                if (fresh?.chaId === curId && putVars(fresh)) await setCharAt(curIdx, fresh);
             }
         }
         for (let i = 0; i < 100000; i++) {
@@ -10072,7 +10106,7 @@ Return JSON only: {"kind":""}`;
             const c = await api.getCharacterFromIndex(i);
             if (!c) break;
             if (!c.chaId || c.chaId === curId || !hasVars(c.defaultVariables)) continue;
-            if (putVars(c)) await api.setCharacterToIndex(i, c);
+            if (putVars(c)) await setCharAt(i, c);
         }
         return late ? 'streaming' : true;
     }
@@ -10089,7 +10123,7 @@ Return JSON only: {"kind":""}`;
             if (m.disabled === undefined) m.disabled = false;
             else if (m.disabled === false) delete m.disabled;
         }
-        await api.setChatToIndex(ci, chi, chat);
+        await setChatAt(ci, chi, chat);
         return true;
     }
 
@@ -10845,7 +10879,7 @@ Return JSON only: {"kind":""}`;
         if (i < 0) return;
         const m = now.message[i];
         m.data = String(m.data ?? '').replace(TAG_RE, tag => tag.toLowerCase().includes(`::${low}}}`) ? '' : tag).replace(/\s+$/, '');
-        await api.setChatToIndex(ci, chi, now);
+        await setChatAt(ci, chi, now);
         const recs = await loadRecs(char0.chaId);
         const rk = recKeyIn(recs, now, key, i, chi) || recIdOf(chatKeyOf(now, chi), key);
         const rec = recs[rk];
@@ -10915,7 +10949,7 @@ Return JSON only: {"kind":""}`;
             delete rec.back;
         }
         rec.at = Date.now();
-        await api.setChatToIndex(ci, chi, now);
+        await setChatAt(ci, chi, now);
         await saveRecs(char0.chaId, recs);
         for (const x of drop) dropThumb(x.path);
         dropUnused(ci, char0.chaId, drop.map(x => x.name));
@@ -10964,7 +10998,7 @@ Return JSON only: {"kind":""}`;
                 const held = heldNames(await loadRecs(chaId), used);
                 const before = (char.additionalAssets ?? []).length;
                 char.additionalAssets = (char.additionalAssets ?? []).filter(a => !want.has(ncLow(a)) || used.has(ncLow(a)) || held.has(ncLow(a)));
-                if (char.additionalAssets.length !== before) await api.setCharacterToIndex(ci, char);
+                if (char.additionalAssets.length !== before) await setCharAt(ci, char);
             }).catch(error => console.warn(LOG, 'drop unused', error));
         }, later);
     }
@@ -11006,7 +11040,7 @@ Return JSON only: {"kind":""}`;
         const before = (char.additionalAssets ?? []).length;
         char.additionalAssets = (char.additionalAssets ?? []).filter(a => !drop.has(ncLow(a)));
         const n = before - char.additionalAssets.length;
-        if (n) await api.setCharacterToIndex(v.ci, char);
+        if (n) await setCharAt(v.ci, char);
         const recs = await loadRecs(char.chaId);
         let changed = false;
         for (const [k, rec] of Object.entries(recs)) {
@@ -11901,7 +11935,7 @@ Return JSON only: {"kind":""}`;
         const name = REF_PRE + uid();
         char.additionalAssets ??= [];
         char.additionalAssets.push(ext ? [name, path, ext] : [name, path]);
-        await api.setCharacterToIndex(ci, char);
+        await setCharAt(ci, char);
         return name;
     }
     function refViewAsset(chaId, name, path) {
@@ -11958,7 +11992,7 @@ Return JSON only: {"kind":""}`;
                     return false;
                 });
                 if (!gone.length) return 0;
-                await api.setCharacterToIndex(ci, char);
+                await setCharAt(ci, char);
                 for (const a of gone) dropThumb(a[1]);
                 const v = st.view;
                 if (v?.chaId === chaId) v.assets = v.assets.filter(a => !gone.some(g => g[0] === a.name));
@@ -12375,7 +12409,7 @@ Return JSON only: {"kind":""}`;
         char.additionalAssets = acSwapIn(char.additionalAssets ?? [], x => x?.[0], drop, t.name, [t.name, path, ext]);
         const made = acSwapIn(a.made, n => n, drop, t.name, t.name);
         acLore(char, a, t.e, t.slug, made);
-        await api.setCharacterToIndex(run.ci, char);
+        await setCharAt(run.ci, char);
         acReadHave(char);
         a.made = made;
         for (const [k, n] of Object.entries(a.refName)) if (drop.has(n) && n !== t.name) delete a.refName[k];
@@ -12447,7 +12481,7 @@ Return JSON only: {"kind":""}`;
             lore++;
         }
         const note = acNoteInto(char, a);
-        if (lore || note === 'put' || note === 'cut') await api.setCharacterToIndex(ci, char);
+        if (lore || note === 'put' || note === 'cut') await setCharAt(ci, char);
         return { lore, note };
     }
     async function acDelete(a, name, e, slug, ci, chaId) {
@@ -12458,7 +12492,7 @@ Return JSON only: {"kind":""}`;
         const made = a.made.filter(n => n !== name);
         acLore(char, a, e, slug, made);
         const note = acNoteInto(char, a);
-        await api.setCharacterToIndex(ci, char);
+        await setCharAt(ci, char);
         acReadHave(char);
         a.made = made;
         delete a.prompts[name];
@@ -12501,7 +12535,7 @@ Return JSON only: {"kind":""}`;
             }
             acLore(char, a, e, to, made, [from]);
             note = acNoteInto(char, a);
-            await api.setCharacterToIndex(ci, char);
+            await setCharAt(ci, char);
         } catch (error) {
             Object.assign(a, JSON.parse(snap));
             throw error;
@@ -12525,7 +12559,7 @@ Return JSON only: {"kind":""}`;
         const loreN = lore.filter(ours).length;
         char.globalLore = lore.filter(x => !ours(x));
         const note = acNoteInto(char, a) === 'cut';
-        await api.setCharacterToIndex(ci, char);
+        await setCharAt(ci, char);
         acReadHave(char);
         a.made = [];
         acs.fail.clear();
@@ -12591,7 +12625,7 @@ Return JSON only: {"kind":""}`;
         const char = await api.getCharacterFromIndex(ci);
         if (char?.chaId !== chaId) return '';
         const r = acNoteInto(char, a);
-        if (r === 'put' || r === 'cut') await api.setCharacterToIndex(ci, char);
+        if (r === 'put' || r === 'cut') await setCharAt(ci, char);
         return r;
     }
     function acCutNote(char) {
@@ -15462,7 +15496,7 @@ ${art}
         }
         if (folder && !lore.some(e => e !== folder && e?.folder === folder.key)) lore.splice(lore.indexOf(folder), 1);
         chat.localLore = lore;
-        await api.setCharacterToIndex(ci, char);
+        await setCharAt(ci, char);
     }
     async function castMainLines(w, bot, user, entries, guard, onPart, stopped) {
         const char = w?.char, chaId = char?.chaId;
@@ -15547,7 +15581,7 @@ ${art}
             }
             if (folder && !lore.some(e => e !== folder && e?.folder === folder.key)) lore.splice(lore.indexOf(folder), 1);
             chat.localLore = lore;
-            await api.setCharacterToIndex(ci, ch);
+            await setCharAt(ci, ch);
         });
         loreJob = job.catch(error => console.warn(LOG, 'main lines lore', error));
         await job;
