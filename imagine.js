@@ -1,7 +1,7 @@
 //@name imagine
-//@display-name 💠 이매진 v5.115.2
+//@display-name 💠 이매진 v5.125.10
 //@api 3.0
-//@version 5.115.2
+//@version 5.125.10
 //@update-url https://raw.githubusercontent.com/daelar99-rgb/imagine/main/imagine.js
 //@link https://github.com/daelar99-rgb/imagine 깃허브
 //@arg nai_api_key string NovelAI API 키 (pst- 로 시작하는 영구 토큰)
@@ -12,7 +12,7 @@
     'use strict';
     const api = typeof Risuai !== 'undefined' ? Risuai : risuai;
     const LOG = '[이매진]';
-    const VERSION = '5.115.2';
+    const VERSION = '5.125.10';
     const CLOUD_D = 'M6 18.25A3.5 3.5 0 1 1 6.03 11.25A5 5 0 0 1 15.4 8.37A5 5 0 1 1 16.5 18.25Z';
     const CLOUD_D_LOW = 'M6 18.75A3.5 3.5 0 1 1 6.03 11.75A5 5 0 0 1 15.4 8.87A5 5 0 1 1 16.5 18.75Z';
     const cloudArt = (id, d = CLOUD_D) => `<defs><linearGradient id="${id}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#9ad8ff"/><stop offset=".5" stop-color="#c3a6ff"/><stop offset="1" stop-color="#ffb3dc"/></linearGradient></defs>`
@@ -57,7 +57,9 @@
     };
     const MONO_DROP_RE = /,\s*(?:spot color|monochrome|limited palette)(?=\s*(?:,|::))/g;
     const OLD_BUILTIN_IDS = [DEFAULT_PRESET.id, PRESET2.id, PRESET3.id];
-    const COMIC_TAGS = '1.3::comic, multiple panels, manga::, 1.1::panel borders, varied panel sizes::, varied panel one-page manga, white border';
+    const COMIC_TAGS = '1.3::comic, multiple panels, manga::, 1.1::panel borders, varied panel sizes::, varied panel one-page manga, white border, '
+        + 'cinematic composition, expressive visual storytelling';
+    const COMIC_NEG_TAGS = 'blank panel, fat border';
     const NEG_V12 = DEFAULT_NEG.replace('detailed nose, fat, muscular', 'detailed nose, fat, male, man, muscular');
 
     const NAI_URL = 'https://image.novelai.net/ai/generate-image';
@@ -124,9 +126,9 @@
         countMin: 2,
         countMax: 4,
         size: 'tall',
-        sv: 38,
+        sv: 40,
         bubbles: true,
-        comicCoords: true,
+        comicCoords: false,
         loreMax: 0,
         castMax: 0,
         userFirst: false,
@@ -183,6 +185,10 @@
         }
     }
     const save = (key, value) => {
+        if (instOld) {
+            console.warn(LOG, 'save skipped (retired instance)', key);
+            return Promise.resolve();
+        }
         if (saveBlocked.has(key)) {
             console.warn(LOG, 'save skipped (read failed)', key);
             return Promise.resolve();
@@ -207,14 +213,15 @@
     const randSeed = () => Math.floor(Math.random() * 4294967295);
     const INST = uid();
     let instAt = 0, instOld = false;
-    async function retired() {
+    async function retired(force = false) {
         if (instOld) return true;
-        if (Date.now() - instAt < 1000) return false;
+        if (!force && Date.now() - instAt < 1000) return false;
         instAt = Date.now();
         const v = await api.pluginStorage.getItem('nc:inst').catch(() => null);
         if (v && v !== INST) {
             instOld = true;
             console.warn(LOG, 'newer instance found, retiring');
+            try { rfs.later.length = 0; refStopAll(); } catch (error) { console.warn(LOG, 'retire ref', error); }
             void rootQueue(retireRoot);
         }
         return instOld;
@@ -356,14 +363,8 @@
     const GRID5 = { cols: 5, rows: 5 };
     const freeformOf = model => /^nai-diffusion-5/.test(String(model ?? ''));
     const naiModelNow = () => talkOv ? talkNaiModelOf() : st.set.model;
-    function gridOf(w, h, model) {
-        w = Number(w); h = Number(h);
-        if (!freeformOf(model) || !(w > 0 && h > 0) || w === h) return { ...GRID5 };
-        const raw = 5 * Math.max(w, h) / Math.min(w, h);
-        let n = Math.round(raw);
-        if (n % 2 === 0) n += raw >= n ? 1 : -1;
-        n = Math.min(9, Math.max(5, n));
-        return w > h ? { cols: n, rows: 5 } : { cols: 5, rows: n };
+    function gridOf() {
+        return { ...GRID5 };
     }
     const gridOfReq = req => Array.isArray(req?.grid) && req.grid[0] > 0 && req.grid[1] > 0 ? { cols: req.grid[0], rows: req.grid[1] } : { ...GRID5 };
     const r3 = n => Math.round(n * 1000) / 1000;
@@ -384,9 +385,58 @@
     const coordsOn = req => !!req?.useCoords && ((req.panels ?? 1) === 1
         ? charSlotsOf(req).length >= 2
         : !!req.panelCoords && panelSlotsOf(req).length >= 2);
-    const panelCellsOf = (n, wide) => n >= 4 ? ['B2', 'D2', 'B4', 'D4']
-        : n === 3 ? (wide ? ['A3', 'C3', 'E3'] : ['C1', 'C3', 'C5'])
-        : wide ? ['B3', 'D3'] : ['C2', 'C4'];
+    const PANEL_WORD = 'panel';
+    const panelHeadOf = (pos, { diagonal = false } = {}) => !pos ? '' : `${pos}${diagonal ? ' diagonal' : ''} ${PANEL_WORD}`;
+    const T3 = 1 / 3, T6 = 2 / 3;
+    const PAGE_LIST = [
+        { id: 'stack2', pos: ['top', 'bottom'], box: [[0, 0, 1, 0.5], [0, 0.5, 1, 1]], neg: 'middle panel' },
+        { id: 'side2', pos: ['left', 'right'], box: [[0, 0, 0.5, 1], [0.5, 0, 1, 1]], neg: 'middle panel' },
+        { id: 'top_pair', pos: ['top left', 'top right', 'bottom'], box: [[0, 0, 0.5, 0.5], [0.5, 0, 1, 0.5], [0, 0.5, 1, 1]] },
+        { id: 'bottom_pair', pos: ['top', 'bottom left', 'bottom right'], box: [[0, 0, 1, 0.5], [0, 0.5, 0.5, 1], [0.5, 0.5, 1, 1]] },
+        { id: 'stack3', pos: ['top', 'middle', 'bottom'], box: [[0, 0, 1, T3], [0, T3, 1, T6], [0, T6, 1, 1]] },
+        { id: 'side3', pos: ['left', 'middle', 'right'], box: [[0, 0, T3, 1], [T3, 0, T6, 1], [T6, 0, 1, 1]] },
+        { id: 'big_left', pos: ['left', 'top right', 'bottom right'], box: [[0, 0, 0.5, 1], [0.5, 0, 1, 0.5], [0.5, 0.5, 1, 1]] },
+        { id: 'big_right', pos: ['top left', 'bottom left', 'right'], box: [[0, 0, 0.5, 0.5], [0, 0.5, 0.5, 1], [0.5, 0, 1, 1]] },
+        { id: 'grid4', pos: ['top left', 'top right', 'bottom left', 'bottom right'], box: [[0, 0, 0.5, 0.5], [0.5, 0, 1, 0.5], [0, 0.5, 0.5, 1], [0.5, 0.5, 1, 1]] },
+    ];
+    const shapeOf = (w, h) => w > h ? 'wide' : w < h ? 'tall' : 'square';
+    const PAGE_IDS = {
+        tall: ['stack2', 'side2', 'top_pair', 'bottom_pair', 'stack3', 'big_left', 'big_right', 'grid4'],
+        wide: ['stack2', 'side2', 'top_pair', 'bottom_pair', 'side3', 'big_left', 'big_right', 'grid4'],
+        square: ['stack2', 'side2', 'top_pair', 'bottom_pair', 'big_left', 'big_right', 'grid4'],
+    };
+    const PAGE_DEFAULT = {
+        tall: { 2: 'stack2', 3: 'stack3', 4: 'grid4' },
+        wide: { 2: 'side2', 3: 'big_left', 4: 'grid4' },
+        square: { 2: 'stack2', 3: 'big_left', 4: 'grid4' },
+    };
+    const pageById = id => PAGE_LIST.find(L => L.id === id);
+    const pagesOf = shape => (PAGE_IDS[shape] ?? PAGE_IDS.tall).map(pageById);
+    const pagesFor = (n, shape) => pagesOf(shape).filter(L => L.pos.length === n);
+    const pageDefault = (n, shape) => pageById((PAGE_DEFAULT[shape] ?? PAGE_DEFAULT.tall)[clampInt(n, 2, 4, 2)]);
+    const pageOf = (id, n, shape) => {
+        const key = tidy(id).toLowerCase().replace(/[\s-]+/g, '_');
+        return pagesFor(n, shape).find(L => L.id === key) ?? pageDefault(n, shape);
+    };
+    const boxMid = ([x0, y0, x1, y1], G) => snapXY((x0 + x1) / 2, (y0 + y1) / 2, G);
+    const pagePlaces = (L, G) => L.box.map((b, k) => ({ ...boxMid(b, G), pos: L.pos[k], box: b }));
+    const axisIn = (n, lo, hi) => Array.from({ length: n }, (_, i) => r3((i + 0.5) / n)).filter(v => v > lo && v < hi);
+    const evenPicks = (n, m) => Array.from({ length: m }, (_, i) => Math.max(0, Math.round((i + 0.5) * n / m - 0.5)));
+    function spreadInBox(k, box, G = GRID5) {
+        const mid = boxMid(box, G);
+        if (k <= 1) return k === 1 ? [mid] : [];
+        const [x0, y0, x1, y1] = box;
+        const cols = axisIn(G.cols, x0, x1), inRows = axisIn(G.rows, y0, y1);
+        if (!cols.length || !inRows.length) return Array.from({ length: k }, () => ({ ...mid }));
+        const near = [...inRows].sort((a, b) => Math.abs(a - mid.y) - Math.abs(b - mid.y) || a - b);
+        const rows = near.slice(0, Math.min(near.length, Math.ceil(k / cols.length))).sort((a, b) => a - b);
+        const out = [];
+        rows.forEach((y, r) => {
+            const m = Math.floor(k / rows.length) + (r < k % rows.length ? 1 : 0);
+            for (const i of evenPicks(cols.length, m)) out.push({ x: cols[i], y });
+        });
+        return out;
+    }
     const slotCapOf = model => /^nai-diffusion-5/.test(String(model ?? '')) ? 32 : 6;
     const slotCapNow = () => slotCapOf(naiModelNow());
     const clampInt = (v, lo, hi, dflt) => {
@@ -613,6 +663,7 @@
             }],
             [38, false, () => { st.set.comicCoords = true; }],
             [39, false, () => { if (st.set.talkKind === 'comic2') st.set.talkKind = 'comic'; }],
+            [40, false, () => { delete st.set.comicCoords; }],
         ];
         if (set && typeof set === 'object') for (const [n, needPresets, run, bump = true] of SV_STEPS) {
             if (set.sv >= n || (needPresets && !st.presets.length)) continue;
@@ -686,10 +737,18 @@
         const cast = v && Array.isArray(v.list) ? v : { list: [], at: 0 };
         cast.list = cast.list.filter(e => e && typeof e === 'object').map(normCast);
         if (uniqKeys(cast.list)) Promise.resolve().then(() => saveCast(chaId, cast)).catch(e => console.warn(LOG, 'cast key', e));
+        saveBlocked.delete('nc:cast:' + chaId);
         castCache.set(chaId, cast);
+        if (st.view?.chaId === chaId && st.view.cast !== cast) { st.view.cast = cast; render(); }
         return cast;
     }
-    const saveCast = (chaId, cast) => save('nc:cast:' + chaId, cast);
+    const saveCast = (chaId, cast) => {
+        if (castCache.get(chaId) !== cast) {
+            console.warn(LOG, 'cast save skipped (stale copy)', chaId);
+            return Promise.resolve();
+        }
+        return save('nc:cast:' + chaId, cast);
+    };
 
     async function loadRecs(chaId) {
         if (recCache.has(chaId)) return recCache.get(chaId);
@@ -1230,7 +1289,7 @@
                     if (want && !(want in v) && v.error) throw askError(`모델이 오류를 돌려주었습니다: ${modelErrorText(v.error)}`, 'it was an error object');
                     if (want && !(want in v)) throw askError(`응답 JSON에 ${want} 항목이 없습니다.`, `the JSON had no "${want}" key`);
                     const bad = check?.(v);
-                    if (bad) throw askError(bad, `the "${want}" list was empty or not a list of objects`);
+                    if (bad) throw askError(bad.msg ?? bad, bad.hint ?? `the "${want}" list was empty or not a list of objects`);
                     return v;
                 } catch (error) {
                     if (error?.isStop || busy?.stop) throw stopError();
@@ -1298,7 +1357,7 @@ ${TAG_STYLE}`;
 
     const isIllust = () => (talkOv?.kind ?? st.set.kind) === 'illust';
     const bubblesNow = () => !isIllust() && !!(talkOv ? talkOv.bubbles : st.set.bubbles);
-    const comicCoordsNow = () => !!talkOv || st.set.comicCoords !== false;
+    const comicCoordsNow = () => !!talkOv || st.set.comicCoords === true;
     const kindName = () => isIllust() ? '삽화' : '만화';
     const sizeNow = () => talkOv?.size ?? (sizeWH(st.set.size) ? st.set.size : 'tall');
     const COUNT_MAX = 10;
@@ -1376,9 +1435,24 @@ ${TAG_STYLE}`;
     const gridWords = G => `a ${G.cols}x${G.rows} grid (${G.cols} columns, ${G.rows} rows) laid over the ${G.cols === G.rows ? '' : 'whole '}canvas${G.cols === G.rows ? '' : ', so each cell is about square on the image'}. Letter A-${CELL_COLS[G.cols - 1]} = column, left to right; number 1-${G.rows} = row, top to bottom; A1 is the top-left corner, ${centerCell(G)} the center, ${lastCell(G)} the bottom-right corner.`;
     const cellRuleOne = G => { const c = k => cellIn(k, G);
         return `- cell: where each character sits, as a cell code on ${gridWords(G)} Put the cell on the character's face / body center. With 2 characters, give them different cells that match the composition (e.g. ${c('B3')} and ${c('D3')} side by side, ${c('B4')} and ${c('D2')} for one low and one high). With 3 or more, give each one a different cell (e.g. ${c('B3')}, ${c('C3')} and ${c('D3')} side by side; ${c('B3')} and ${c('D3')} on both sides of one at ${c('C4')} in the middle; ${c('B4')}, ${c('D4')} and ${c('C2')} for one behind; ${c('A3')}, ${c('B3')}, ${c('D3')} and ${c('E3')} for four in a row). With 1 character write "${centerCell(G)}": the app sends no position for a single character.`; };
-    const PANEL_CELL_RULE = `  - cell: where this panel sits on the page, as ONE cell code on a 5x5 grid laid over the whole image: the center of the panel's frame. Letter A-E = column, left to right; number 1-5 = row, top to bottom; A1 is the top-left corner, C3 the center, E5 the bottom-right corner. Follow the reading order of the panels array: earlier panels sit higher, and on the same row further left. Every panel gets a different cell. Pick a layout that fits the canvas and the beats, e.g. 2 panels on a portrait page "C2" and "C4" (stacked), on a landscape page "B3" and "D3" (side by side); 3 panels "C1", "B4", "D4" (one wide panel on top, two below) or "C1", "C3", "C5" (stacked); 4 panels "B2", "D2", "B4", "D4" (2x2) or "C1", "B3", "D3", "C5". The app places the panel's characters and action at that spot of the page.`;
-    const comicRules = () => comicCoordsNow() ? PANEL_RULES.comic.replace('\n  - Targets:', `\n${PANEL_CELL_RULE}\n  - Targets:`) : PANEL_RULES.comic;
-    const panelRules = (G = GRID5) => [isIllust() ? PANEL_RULES.one.replace('{{CELL_RULE}}', cellRuleOne(G)) : comicRules(), askGenre() ? GENRE_RULE : '', monoNow() ? DYNAMIC_RULE() : '', monoNow() ? ACCENT_RULE() : ''].filter(Boolean).join('\n');
+    const pageWords = L => L.pos.map((w, k) => `panel ${k + 1} ${w}`).join(', ');
+    const pageRule = form => `- page: the panel layout of this page, ONE id from this list matching the number of panels. Panel 1 is the first entry of the panels array, and the app places and frames each panel by this order:
+${[2, 3, 4].map(n => `  ${n} panels: ${pagesFor(n, form).map(L => `"${L.id}" (${pageWords(L)})`).join('; ')}`).join('\n')}
+  Pick the layout that fits the beats: e.g. "big_left" or "big_right" give one tall panel for the main beat. An emph panel takes its place in this order like any other panel.`;
+    const PANEL_DIAG_RULE = '  - diagonal: true when this panel\'s frame should be slanted for a dynamic beat (a sudden move, an impact, a shock, a burst of emotion); otherwise false. Use it sparingly: most panels are false.';
+    const PANEL_EMPH_RULE = `  - emph: true for a close-up panel that zooms into body parts or one object at the peak of the moment (a kiss: both lips; hands gripping each other; a tear; a ring slipped onto a finger). At most ONE emph panel per page, never the first panel, and it counts toward the 2 to 4 panels. Most pages have none; otherwise false. In an emph panel: who lists only the characters whose parts are shown, and each of them must also be in an earlier panel of this page; camera is "close-up" or "extreme close-up"; tags has one entry per who, each starting with ONE bare body-part noun (lips, hands, eyes, fingers; never his / her / a name), then a few tags of what that part does, no sentences (e.g. "lips, kiss, blush" and "lips, kiss"). With no character at all, who is empty and tags is one entry describing the object. text and by are "". The app writes whose part it is.`;
+    const COORD_COMIC_EDITS = [
+        [' (the app writes "solo")', ''],
+        ['A panel with no character at all gets an empty who.', 'A panel with no character at all gets an empty who. List who from left to right as they stand in the panel: the app places them side by side in that order.'],
+        [/\n {2}- layout:[^\n]*/, ''],
+        ['the app turns each @name into that character\'s label.', 'the app turns each @name into a role word (the girl, the boy, the dragon).'],
+    ];
+    const comicRules = form => comicCoordsNow()
+        ? COORD_COMIC_EDITS.reduce((s, [a, b]) => s.replace(a, b), PANEL_RULES.comic)
+            .replace('\n- panels: one entry per panel', `\n${pageRule(form)}\n- panels: one entry per panel`)
+            .replace('\n  - Targets:', `\n${PANEL_DIAG_RULE}\n${PANEL_EMPH_RULE}\n  - Targets:`)
+        : PANEL_RULES.comic;
+    const panelRules = (G = GRID5, form = 'tall') => [isIllust() ? PANEL_RULES.one.replace('{{CELL_RULE}}', cellRuleOne(G)) : comicRules(form), askGenre() ? GENRE_RULE : '', monoNow() ? DYNAMIC_RULE() : '', monoNow() ? ACCENT_RULE() : ''].filter(Boolean).join('\n');
     const GENRE_ALIAS = { battle: 'action', combat: 'action', fight: 'action', fighting: 'action', chase: 'action', romantic: 'romance', love: 'romance', comic: 'comedy', funny: 'comedy', gag: 'comedy', scary: 'horror', creepy: 'horror', sadness: 'sad', melancholy: 'sad', tragic: 'sad', tense: 'suspense', tension: 'suspense', mystery: 'suspense', thriller: 'suspense', everyday: 'daily', 'slice of life': 'daily', calm: 'daily', explicit: 'nsfw', sexual: 'nsfw', erotic: 'nsfw', lewd: 'nsfw', nude: 'nsfw', nudity: 'nsfw' };
     function genreKey(v) {
         const t = tidy(v).toLowerCase();
@@ -1431,7 +1505,9 @@ ${TAG_STYLE}`;
         const size = sizeNow();
         const [w, h] = sizeWH(size) ?? SIZES.tall;
         const shape = w > h ? 'landscape' : w < h ? 'portrait' : 'square';
+        const form = shapeOf(w, h);
         const G = gridOf(w, h, naiModelNow());
+        const coordComic = !isIllust() && comicCoordsNow();
         const role = withInput
             ? (isIllust()
                 ? 'You are an illustration director. You turn what the user just wrote in a roleplay (USER PRIORITY STAGING: their own character\'s action or line, or what they direct or narrate other characters doing) and how the reply answers it (TARGET MESSAGE) into NovelAI prompts for standalone illustrations: one moment per image, no panels, no speech bubbles, no text.'
@@ -1456,12 +1532,15 @@ ${TAG_STYLE}`;
 - When USER PRIORITY STAGING is the user's own character acting or speaking, draw them as the CAST entry marked [user persona]; if CAST has none, show it through the other character's reaction or as "out of frame, hand". When USER PRIORITY STAGING directs or narrates other characters, draw those characters doing it; the user persona does not need to appear.` : '';
         const panelChoice = isIllust()
             ? '- panels: always 1.'
-            : `- panels: 2 to 4 entries, chosen per image. 2 for setup → reaction (good for dialogue), 3-4 only when the moment really has that many quick beats.${shape === 'portrait' ? '' : ` The canvas is ${shape}, so prefer 2 and avoid 3-4.`}`;
+            : `- panels: 2 to 4 entries, chosen per image. 2 for setup → reaction (good for dialogue), 3-4 only when the moment really has that many quick beats.${shape === 'portrait' ? '' : ` The canvas is ${shape}, so prefer 2 and avoid 3-4.`}${coordComic ? ' At most one of them is an emph panel.' : ''}`;
+        const panelSchema = coordComic
+            ? '{"who":["..."],"diagonal":false,"emph":false,"camera":"...","tags":["..."],"text":"...","by":"..."}'
+            : '{"who":["..."],"camera":"...","layout":"...","tags":["..."],"text":"...","by":"..."}';
         const imageSchema = isIllust()
             ? `{"title":"...","after":"...","panels":1,"scene":"...","chars":[{"name":"...","type":"","tags":"...","gaze":"...","uc":"","cell":"${centerCell(G)}"}],"bubbles":[{"by":"...","text":"..."}],"uc":""}`
-            : `{"title":"...","after":"...","scene":"...","panels":[{"who":["..."],${comicCoordsNow() ? '"cell":"C2",' : ''}"camera":"...","layout":"...","tags":["..."],"text":"...","by":"..."}],"uc":""}`;
+            : `{"title":"...","after":"...","scene":"...",${coordComic ? `"page":"${pageDefault(2, form).id}",` : ''}"panels":[${panelSchema}],"uc":""}`;
         const imageOut = imageSchema.replace('"uc":""}', `${askGenre() ? '"genre":"none",' : ''}${monoNow() ? '"severity":1,"accent":[],' : ''}"uc":""}`);
-        const promptFields = isIllust() ? 'scene, chars[].tags, chars[].gaze' : 'scene, panels[].camera, panels[].layout, panels[].tags';
+        const promptFields = isIllust() ? 'scene, chars[].tags, chars[].gaze' : `scene, panels[].camera, ${coordComic ? '' : 'panels[].layout, '}panels[].tags`;
         const lineFields = isIllust() ? 'bubbles[].text' : 'panels[].text';
         const nameFields = isIllust() ? 'chars[].name and bubbles[].by use' : 'panels[].who and panels[].by use';
         return `${role}
@@ -1477,7 +1556,7 @@ ${pick}
 ${panelChoice}
 ${isIllust() ? '- List every character who is in frame in this moment in chars, however many there are: when the TARGET MESSAGE shows three or more people together (e.g. two hugging one from both sides), list them all. Someone who is not in frame may still appear as "out of frame, hand" inside scene and is NOT listed in chars. NovelAI draws at most ' + slotCapNow() + ' entries (each monster counts as one, the same as a person), so with more than ' + slotCapNow() + ' list the ' + slotCapNow() + ' most important.\n- A monster or creature that is a main subject of the moment (dragon, slime, golem, beast, a summoned or holographic monster) is listed in chars too, as one more entry with "type":"monster". Several monsters in frame are several entries, one per monster, with no separate monster limit. Its name is a short English name (e.g. "dragon"); when two or more share a kind, give each a different name (e.g. "goblin a", "goblin b"). Its tags start with the creature tag and describe its looks, size and action (e.g. "dragon, giant, holographic, breathing fire, wings spread"), and its cell is where it is. Do not describe it in scene then, and never list it in state.cast.\n- DIRECTION: when two entries interact (talking, kissing, hugging, handing something over, holding hands, arguing, fighting, a spell or beam aimed at the other, ...), the direction must read clearly. Use the ACTUAL action of this moment, never a different one: never add attacking or fighting tags to a scene that is not a fight. One-way action: the actor gets source#<action>, the other gets target#<action> (e.g. "source#talking" / "target#talking", "source#headpat" / "target#headpat", "source#punching" / "target#punching"). Both do it together: both get mutual#<action> (e.g. "mutual#kiss", "mutual#hug", "mutual#holding hands"). Give both "facing another" in tags and "looking at another, looking at the <role of the other>" in gaze when they face each other (skip "facing another" for a hug from behind or similar). Put their cells on opposite sides so they face each other across the canvas (e.g. B3 and D3; B4 and D2 for a big monster behind), and when one aims something at the other, write it toward the other one (e.g. "reaching toward the dragon", "beam toward the dragon"). With 3 or more entries, each one-way action still pairs actors with a target.' : '- Different panels may show different characters.'}
 
-${panelRules(G)}
+${panelRules(G, form)}
 
 ${bubbleRules(4, withInput)}
 
@@ -1919,7 +1998,8 @@ Return entries only for the characters in this list that the character sheet, lo
         return done;
     }
 
-    const keepMine = (old, e) => ({ ...(old.skip ? { skip: old.skip } : {}), ...(!e.kind && old.kind ? { kind: old.kind } : {}) });
+    const keepMine = (old, e) => ({ ...(old.skip ? { skip: old.skip } : {}), ...(!e.kind && old.kind ? { kind: old.kind } : {}),
+        ...(old.ref ? { ref: old.ref } : {}), ...(old.refHold ? { refHold: old.refHold } : {}), ...(old.refNo ? { refNo: old.refNo } : {}) });
     function mergeCast(cast, fresh) {
         const left = new Set(cast.list);
         const take = f => { const o = [...left].find(f); if (o) left.delete(o); return o ?? null; };
@@ -2238,33 +2318,31 @@ Rules
     const LOOK_NEG_KEYS = ['haircolor', 'hairstyle', 'bangs', 'eyes'];
     const lookNegOf = (e, state) => !e ? [] : [...LOOK_NEG_KEYS.filter(k => !(wearBrief && k === 'bangs')).flatMap(k => tagsOf(wearOf(e, state, k))), ...tagsOf(lookNow(e))].filter(t => !isNone(t));
     const negKey = t => tidy(String(t ?? '').toLowerCase().replace(/-?\d+(?:\.\d+)?::|::/g, ' ').replace(/[{}\[\]]/g, ' ').replace(/_/g, ' '));
-    const ownTagsOf = (prompt, labelList) => String(prompt ?? '').split(/[,\n]|\s\+\s/).map(t => {
+    const ownTagsOf = (prompt, labelList = []) => String(prompt ?? '').split(/[,\n]|\s\+\s/).map(t => {
         let s = tidy(t);
         const l = labelList.find(n => s.toLowerCase().startsWith(`${n.toLowerCase()}:`));
         if (l) s = s.slice(l.length + 1);
         return negKey(s);
     }).filter(Boolean);
     const tagClash = (a, own) => own.some(b => a === b || ` ${b} `.includes(` ${a} `) || (b.includes(' ') && ` ${a} `.includes(` ${b} `)));
-    function buildComicReq(img, cast, state) {
-        const p = preset();
-        const [w, h] = sizeWH(sizeNow()) ?? SIZES.tall;
-        const slots = [];
-        const nums = new Map();
-        const numOf = x => { if (!nums.has(x.key)) nums.set(x.key, nums.size + 1); return nums.get(x.key); };
-        const labels = new Map();
-        const labelOf = x => { if (!labels.has(x.key)) labels.set(x.key, tidy(x.e?.canon) || `char${numOf(x)}`); return labels.get(x.key); };
-        const looks = new Map();
-        const canonHead = x => {
-            const tag = tidy(x.e?.canon);
-            if (!tag) return [];
-            const bare = canonBare(tag);
-            return bare.toLowerCase() === tag.toLowerCase() ? [] : [bare];
-        };
-        const kindOf = x => x.e ? x.type : x.name;
-        let panelN = 0;
+    const COMIC_MAX = 4;
+    const COMIC_MIN = 2;
+    const fewPanels = v => (Array.isArray(v?.images) ? v.images : []).some(x => x && typeof x === 'object' && Array.isArray(x.panels)
+        && x.panels.filter(p => p && typeof p === 'object').length < COMIC_MIN);
+    const FEW_PANELS = { msg: '모델이 컷이 하나뿐인 만화를 돌려주었습니다.', hint: 'a comic image had fewer than 2 panels; every comic image needs 2 to 4 panels, never a single panel' };
+    const comicKindOf = x => x.e ? x.type : x.name;
+    const isTrue = v => v === true || /^true$/i.test(tidy(v));
+    const unquote = t => String(t ?? '').trim().replace(/^["'“”‘’「」『』]+|["'“”‘’「」『』]+$/g, '');
+    const sayOf = line => line ? `head next to speech bubble${TAG_JOIN}speech bubble with Text: ${line} ` : '';
+    const namesOf = x => [...new Set([x.raw, x.name, x.e?.key, ...(x.e?.keys ?? [])])].filter(Boolean);
+    const swapRefs = (text, pairs) => pairs.slice().sort((a, b) => b[0].length - a[0].length)
+        .reduce((r, [n, to]) => r.split(`@${n}`).join(to), String(text ?? '')).replace(/@(?=\S)/g, '');
+
+    function comicPanelsOf(img, cast, state) {
+        const out = [];
         for (const pn of img.panels) {
             if (!pn || typeof pn !== 'object') continue;
-            if (panelN >= 4) break;
+            if (out.length >= COMIC_MAX) break;
             const who = [];
             for (const name of (Array.isArray(pn.who) ? pn.who : [pn.who]).map(tidy).filter(Boolean)) {
                 const e = findCast(cast, name);
@@ -2272,80 +2350,249 @@ Rules
                 if (who.some(x => x.key === key)) continue;
                 who.push({ key, e, raw: name, name: e?.name ?? name, type: e?.type ?? 'other' });
             }
-            for (const x of who) { labelOf(x); if (!looks.has(x.key)) looks.set(x.key, lookNegOf(x.e, state)); }
-            const types = who.map(x => x.type);
-            const idents = who.map(({ e }) => e ? identTags(e, k => wearOf(e, state, k), k => noneOf(e, state, k)).slice(1) : []);
-            const head = who.length ? joinTags(kindCount(who.map(kindOf)), who.length === 1 ? 'solo' : '') : 'no humans';
-            const line = bubblesNow() ? quoteText(String(pn.text ?? '').trim().replace(/^["'“”‘’「」『』]+|["'“”‘’「」『』]+$/g, '')) : '';
-            const cam = joinTags(noText(dropNone(pn.camera)));
-            const layRaw = who.length >= 2 ? joinTags(noText(dropNone(pn.layout))).replace(/@/g, '') : '';
-            const lay = CJK_RE.test(layRaw) ? '' : layRaw;
             const rawActs = (Array.isArray(pn.tags) ? pn.tags : [pn.tags]).map(dropNone);
-            const refs = who.flatMap(x => [...new Set([x.raw, x.name, x.e?.key, ...(x.e?.keys ?? [])])].filter(Boolean).map(n => [n, labelOf(x)])).sort((a, b) => b[0].length - a[0].length);
-            const refOf = t => refs.reduce((r, [n, k]) => r.split(`@${n}`).join(k), String(t ?? '')).replace(/@(?=\S)/g, '');
-            const acts = (who.length ? who : [null]).map((x, k) => refOf(noText(rawActs[k] ?? rawActs[0] ?? '')));
+            for (const [k, x] of who.entries()) {
+                x.idents = x.e ? identTags(x.e, w => wearOf(x.e, state, w), w => noneOf(x.e, state, w)).slice(1) : [];
+                x.looks = lookNegOf(x.e, state);
+                x.act = noText(rawActs[k] ?? rawActs[0] ?? '');
+            }
+            const line = bubblesNow() ? quoteText(unquote(pn.text)) : '';
             const byE = tidy(pn.by) ? findCast(cast, tidy(pn.by)) : null;
             const byKey = byE?.id ?? tidy(pn.by).toLowerCase();
-            const sayAt = line && who.length ? Math.max(0, who.findIndex(x => x.key === byKey)) : -1;
-            const say = line ? `head next to speech bubble${TAG_JOIN}speech bubble with Text: ${line} ` : '';
+            out.push({
+                who, line,
+                sayAt: line && who.length ? Math.max(0, who.findIndex(x => x.key === byKey)) : -1,
+                cam: joinTags(noText(dropNone(pn.camera))),
+                layout: pn.layout, act0: noText(rawActs[0] ?? ''),
+                uc: tidy(pn.uc),
+                diagonal: isTrue(pn.diagonal), emph: isTrue(pn.emph),
+            });
+        }
+        return out;
+    }
+
+    function resolveEmph(panels) {
+        let used = false;
+        return panels.flatMap((pn, i) => {
+            if (!pn.emph) return [pn];
+            const story = panels.slice(0, i).filter(p => !p.emph).reverse();
+            if (used || !story.length) return [];
+            const who = pn.who.map(x => ({ ...x, from: story.find(p => p.who.some(y => y.key === x.key)) })).filter(x => x.from);
+            if (pn.who.length && !who.length) return [];
+            used = true;
+            return [{ ...pn, who }];
+        });
+    }
+
+    function plainComicSlots(panels) {
+        const labels = new Map(), looks = new Map();
+        let nums = 0;
+        const labelOf = x => {
+            if (!labels.has(x.key)) labels.set(x.key, tidy(x.e?.canon) || `char${++nums}`);
+            return labels.get(x.key);
+        };
+        const canonHead = x => {
+            const tag = tidy(x.e?.canon);
+            if (!tag) return [];
+            const bare = canonBare(tag);
+            return bare.toLowerCase() === tag.toLowerCase() ? [] : [bare];
+        };
+        const slots = panels.map(pn => {
+            const { who, sayAt } = pn;
+            for (const x of who) { labelOf(x); if (!looks.has(x.key)) looks.set(x.key, x.looks); }
+            const head = who.length ? joinTags(kindCount(who.map(comicKindOf)), who.length === 1 ? 'solo' : '') : 'no humans';
+            const layRaw = who.length >= 2 ? joinTags(noText(dropNone(pn.layout))).replace(/@/g, '') : '';
+            const lay = CJK_RE.test(layRaw) ? '' : layRaw;
+            const refOf = t => swapRefs(t, who.flatMap(x => namesOf(x).map(n => [n, labelOf(x)])));
+            const acts = who.length ? who.map(x => refOf(x.act)) : [refOf(pn.act0)];
+            const say = sayOf(pn.line);
             const personLine = k => {
                 const [tg, prose] = splitAct(acts[k]);
-                return `${labelOf(who[k])}: ${[mergeTags(canonHead(who[k]), kindOf(who[k]), idents[k], tg).join(TAG_JOIN), prose, k === sayAt ? say : ''].filter(Boolean).join(TAG_JOIN)}`;
+                return `${labelOf(who[k])}: ${[mergeTags(canonHead(who[k]), comicKindOf(who[k]), who[k].idents, tg).join(TAG_JOIN), prose, k === sayAt ? say : ''].filter(Boolean).join(TAG_JOIN)}`;
             };
-            const lines = [who.length ? `${joinTags(head, lay)},` : '', cam ? `${cam},` : ''].filter(Boolean);
+            const lines = [who.length ? `${joinTags(head, lay)},` : '', pn.cam ? `${pn.cam},` : ''].filter(Boolean);
             if (who.length) {
                 for (const k of who.map((x, i) => i).filter(i => i !== sayAt)) lines.push(`${personLine(k)},`);
                 if (sayAt >= 0) lines.push(personLine(sayAt));
             } else lines.push([withTags(head, acts[0]), say].filter(Boolean).join(TAG_JOIN));
-            slots.push({
-                prompt: endComma(lines.join('\n')),
-                uc: tidy(pn.uc), x: 0.5, y: 0.5, cell: tidy(pn.cell), kind: 'panel', type: types[0] ?? 'other',
+            return {
+                prompt: endComma(lines.join('\n')), uc: pn.uc, x: 0.5, y: 0.5, kind: 'panel', type: who[0]?.type ?? 'other',
                 name: who.map(x => x.name).join(' · '), keys: who.map(x => x.key),
                 chars: who.map(x => [String(x.name).toLowerCase(), labelOf(x)]),
-            });
-            panelN++;
-        }
+            };
+        });
         const labelList = [...labels.values()];
         for (const sl of slots) {
-            const own = ownTagsOf(sl.prompt, labelList);
-            const seen = new Set(tagsOf(sl.uc).map(negKey));
-            const add = [...labels].filter(([k]) => !sl.keys.includes(k))
-                .flatMap(([k, n]) => [n, ...(looks.get(k) ?? []).filter(t => !tagClash(negKey(t), own))])
-                .filter(t => { const s = negKey(t); if (!s || seen.has(s)) return false; seen.add(s); return true; });
-            sl.uc = joinTags(sl.uc, add);
+            const absent = [...labels].filter(([k]) => !sl.keys.includes(k)).flatMap(([k, n]) => [n, ...(looks.get(k) ?? [])]);
+            sl.uc = negWith(sl, absent, labelList);
             delete sl.keys;
         }
-        const pslots = slots.filter(sl => sl.kind === 'panel');
-        const panelCoords = pslots.length >= 2 && comicCoordsNow();
-        if (panelCoords) {
-            const given = pslots.map(sl => xyOfCell(sl.cell));
-            const ok = given.every(Boolean) && new Set(given.map(xy => `${xy.x},${xy.y}`)).size === given.length;
-            const dflt = panelCellsOf(pslots.length, w > h);
-            pslots.forEach((sl, k) => Object.assign(sl, ok ? given[k] : xyOfCell(dflt[k])));
+        return slots;
+    }
+
+    function negWith(sl, add, labelList = []) {
+        const own = ownTagsOf(sl.prompt, labelList);
+        const seen = new Set(tagsOf(sl.uc).map(negKey));
+        const keep = add.filter(t => {
+            const s = negKey(t);
+            if (!s || seen.has(s) || (!labelList.includes(t) && tagClash(s, own))) return false;
+            seen.add(s);
+            return true;
+        });
+        return joinTags(sl.uc, keep);
+    }
+
+    function roleOf(self, target, members) {
+        const kind = comicKindOf(target);
+        if (kind === 'other') return 'the other one';
+        const same = members.filter(m => m !== target && m !== self && comicKindOf(m) === kind).length;
+        if (same > 0) return `another ${kind}`;
+        return target !== self && comicKindOf(self) === kind ? `the other ${kind}` : `the ${kind}`;
+    }
+    const FULL_BOX = [0, 0, 1, 1];
+    const panelPlaces = (panels, layout, G) => !layout
+        ? panels.map(() => ({ ...boxMid(FULL_BOX, G), pos: '', box: FULL_BOX }))
+        : pagePlaces(layout, G);
+    function slotDescsOf(panels, places) {
+        const descs = [];
+        panels.forEach((pn, p) => {
+            const base = { pn, p, at: places[p] };
+            if (pn.emph) descs.push({ ...base, emph: true, lead: false });
+            else if (!pn.who.length) descs.push({ ...base, x: null, lead: true });
+            else pn.who.forEach((x, k) => descs.push({ ...base, x, k, lead: k === Math.max(0, pn.sayAt) }));
+        });
+        for (const d of descs.filter(d => d.emph))
+            d.refs = d.pn.who.map(x => descs.find(r => r.pn === x.from && r.x?.key === x.key));
+        return descs;
+    }
+    function capSlots(descs, cap) {
+        if (descs.length <= cap) return descs;
+        const keep = new Set();
+        const take = d => { if (keep.size < cap) keep.add(d); };
+        descs.filter(d => d.lead).forEach(take);
+        for (const d of descs.filter(d => d.emph)) {
+            const need = d.refs.filter(r => !keep.has(r));
+            if (keep.size + 1 + need.length <= cap) [...need, d].forEach(r => keep.add(r));
         }
-        for (const sl of slots) delete sl.cell;
+        descs.filter(d => !d.emph).forEach(take);
+        return descs.filter(d => keep.has(d));
+    }
+    function storyPrompt(d) {
+        const { pn, x, at } = d;
+        const kind = x ? comicKindOf(x) : '';
+        const head = joinTags(panelHeadOf(at.pos, { diagonal: pn.diagonal }), x ? (kind === 'other' ? '' : kind) : 'no humans');
+        const refOf = t => swapRefs(t, pn.who.flatMap(y => namesOf(y).map(n => [n, roleOf(x, y, pn.who)])));
+        let body;
+        if (!x) body = [withTags(refOf(pn.act0)), sayOf(pn.line)].filter(Boolean).join(TAG_JOIN);
+        else {
+            const [tg, prose] = splitAct(refOf(x.act));
+            const canon = tidy(x.e?.canon), bare = canon ? canonBare(canon) : '';
+            const front = [canon, bare.toLowerCase() !== canon.toLowerCase() ? bare : ''];
+            body = [mergeTags(front, x.idents, tg).join(TAG_JOIN), prose, d.k === pn.sayAt ? sayOf(pn.line) : ''].filter(Boolean).join(TAG_JOIN);
+        }
+        return endComma([head ? `${head},` : '', pn.cam ? `${pn.cam},` : '', body].filter(Boolean).join('\n'));
+    }
+    const PART_OWNER = /^(?:(?:his|her|their|its)\s+|@?[^\s,']+'s\s+)/i;
+    function emphPrompt(d) {
+        const { pn, at } = d;
+        const charOf = k => `char${d.refs[k].no}`;
+        const pairs = pn.who.flatMap((y, k) => namesOf(y).map(n => [n, charOf(k)]));
+        const parts = [], rest = [];
+        pn.who.forEach((x, k) => {
+            const [first = '', ...more] = tagsOf(swapRefs(x.act, pairs));
+            parts.push(`${charOf(k)}'s ${tidy(first.replace(PART_OWNER, '')) || 'face'}`);
+            rest.push(...more);
+        });
+        const body = pn.who.length ? withTags(parts, mergeTags(rest)) : withTags(swapRefs(pn.act0, []));
+        return endComma([`${panelHeadOf(at.pos, { diagonal: pn.diagonal })},`, pn.cam ? `${pn.cam},` : '', body].filter(Boolean).join('\n'));
+    }
+    function absentLooks(panels, present) {
+        const keys = new Set(present.map(x => x.key)), looks = new Map();
+        for (const pn of panels) for (const x of pn.who) if (!keys.has(x.key) && !looks.has(x.key)) looks.set(x.key, x.looks);
+        return [...looks.values()].flat();
+    }
+    function seatKept(kept, G) {
+        const byPanel = new Map();
+        for (const d of kept) byPanel.set(d.p, [...(byPanel.get(d.p) ?? []), d]);
+        for (const ds of byPanel.values()) {
+            const pts = spreadInBox(ds.length, ds[0].at.box, G);
+            ds.forEach((d, i) => { d.xy = pts[i]; });
+        }
+    }
+    function splitComicSlots(panels, layout, G, cap) {
+        const kept = capSlots(slotDescsOf(panels, panelPlaces(panels, layout, G)), cap);
+        kept.forEach((d, i) => { d.no = i + 1; });
+        seatKept(kept, G);
+        const order = [...new Set(kept.map(d => d.p))];
+        const slots = kept.map(d => {
+            const members = d.emph ? d.pn.who : d.x ? [d.x] : [];
+            const sl = {
+                prompt: d.emph ? emphPrompt(d) : storyPrompt(d), uc: d.pn.uc, x: d.xy.x, y: d.xy.y, kind: 'panel',
+                type: d.x?.type ?? 'other', name: members.map(x => x.name).join(' · '),
+                panel: order.indexOf(d.p), pos: d.at.pos,
+            };
+            if (d.emph) sl.emph = true;
+            sl.uc = negWith(sl, absentLooks(panels, d.pn.who));
+            return sl;
+        });
+        return { slots, count: order.length, order };
+    }
+
+    function settlePanels(panels) {
+        let out = panels.length >= 2 ? resolveEmph(panels) : panels;
+        if (out.length < COMIC_MIN && panels.length >= COMIC_MIN) out = panels.map(p => ({ ...p, emph: false }));
+        return out.length === 1 ? [{ ...out[0], emph: false, diagonal: false }] : out;
+    }
+    function buildComicReq(img, cast, state) {
+        const p = preset();
+        const [w, h] = sizeWH(sizeNow()) ?? SIZES.tall;
+        const coords = comicCoordsNow();
+        const raw = comicPanelsOf(img, cast, state);
+        let panels = coords ? settlePanels(raw) : raw;
+        const G = gridOf(w, h, naiModelNow());
+        const split = coords && panels.length >= 2;
+        let layout = split ? pageOf(img.page, panels.length, shapeOf(w, h)) : null;
+        const cap = slotCapNow();
+        let made = coords ? splitComicSlots(panels, layout, G, cap) : { slots: plainComicSlots(panels), count: panels.length };
+        for (let t = 0; split && made.count < panels.length && t < 2; t++) {
+            let next = made.order.map(i => panels[i]);
+            if (next.length < COMIC_MIN) next = raw.map(x => ({ ...x, emph: false }));
+            panels = next;
+            layout = pageOf(img.page, panels.length, shapeOf(w, h));
+            made = splitComicSlots(panels, layout, G, cap);
+        }
+        const { slots, count } = made;
         let neg = removeTokens(p.neg, ['4koma', '2koma', 'multiple views']);
         if (bubblesNow()) neg = removeTokens(neg, ['subtitles', 'captions']);
-        const single = panelN === 1;
         return {
-            base: joinTags(dropTags(p.pos, ['sound effects']), single ? '' : COMIC_TAGS, dropNone(img.scene)),
-            neg: joinTags(neg, img.uc, bubblesNow() ? '' : 'speech bubble, text, english text'),
-            slots, w, h, panels: single ? 1 : clampInt(panelN, 2, 4, 2),
-            useCoords: panelCoords, panelCoords,
+            base: joinTags(dropTags(p.pos, ['sound effects']), COMIC_TAGS, dropNone(img.scene)),
+            neg: joinTags(neg, COMIC_NEG_TAGS, layout?.neg, img.uc, bubblesNow() ? '' : 'speech bubble, text, english text'),
+            slots, w, h, panels: clampInt(count, COMIC_MIN, COMIC_MAX, COMIC_MIN),
+            useCoords: split, panelCoords: split,
+            ...(split ? { split: true, grid: [G.cols, G.rows] } : {}),
             title: tidy(img.title).slice(0, 30),
             after: tidy(img.after).slice(0, 80),
             preset: p.id,
             kind: 'comic',
         };
     }
+    const withPanelCount = req => req?.split && req.panels > 1 ? { ...req, base: joinTags(req.base, `${req.panels}${PANEL_WORD}s`) } : req;
 
     function buildReq(img, cast, state) {
         img = withPlace(img, state);
         const mono = monoNow() && isDynamic(img);
-        if (!mono) return withGenre(buildReqRaw(img, cast, state), img);
+        if (!mono) return refTag(withPanelCount(withGenre(buildReqRaw(img, cast, state), img)), img, cast);
         wearBrief = true;
-        try { return dynReq(img, cast, state); } finally { wearBrief = false; }
+        try { return refTag(withPanelCount(dynReq(img, cast, state)), img, cast); } finally { wearBrief = false; }
     }
+    function refWhoOf(img, cast) {
+        const ids = new Set();
+        for (const c of Array.isArray(img?.chars) ? img.chars : []) { const e = findCast(cast, c?.name); if (e) ids.add(e.id); }
+        for (const pn of Array.isArray(img?.panels) ? img.panels : [])
+            for (const w of Array.isArray(pn?.who) ? pn.who : [pn?.who]) { const e = findCast(cast, tidy(w)); if (e) ids.add(e.id); }
+        return [...ids];
+    }
+    const refTag = (req, img, cast) => req && typeof req === 'object' ? { ...req, refWho: refWhoOf(img, cast) } : req;
     function dynReq(img, cast, state) {
         const scene = stripColors(String(img.scene ?? '').replace(/\d*\.?\d*::\s*action,\s*motion lines,\s*motion blur\s*::,?/gi, ''));
         if (dynLite()) return monoApply(withGenre(buildReqRaw({ ...img, scene }, cast, state), img), img, cast);
@@ -2412,18 +2659,19 @@ Rules
         const loose = [];
         const slots = req.slots.map(sl => sl.kind === 'char' || sl.kind === 'panel' ? { ...sl, prompt: stripColors(sl.prompt) } : sl);
         for (const a of fxs) {
-            const hits = a.who ? slots.filter(sl => (sl.kind === 'char' || sl.kind === 'panel') && String(sl.name ?? '').toLowerCase().split(' · ').includes(a.who)) : [];
+            const hits = a.who ? slots.filter(sl => (sl.kind === 'char' || sl.kind === 'panel') && !sl.emph && String(sl.name ?? '').toLowerCase().split(' · ').includes(a.who)) : [];
             if (!hits.length) { loose.push(a.fx); continue; }
             for (const sl of hits) {
                 const n = (sl.chars ?? []).find(([nm]) => nm === a.who)?.[1];
-                const ls = sl.prompt.split('\n'), i = n ? ls.findIndex(l => l.startsWith(`${n}:`)) : -1;
+                const ls = sl.prompt.split('\n'), i = sl.chars ? (n ? ls.findIndex(l => l.startsWith(`${n}:`)) : -1) : sl.kind === 'panel' ? ls.length - 1 : -1;
                 if (i < 0) { sl.prompt = addBeforeText(sl.prompt, weaponTrail(a.fx, sl.prompt)); continue; }
                 ls[i] = addBeforeText(ls[i], weaponTrail(a.fx, ls[i]));
                 sl.prompt = ls.join('\n');
             }
         }
         return { ...req, base: joinTags(req.base, MONO_TAGS, loose),
-            neg: removeTokens(req.neg, ['unfinished', 'blurry', 'monochrome', 'greyscale', 'sketch']), slots, useCoords: false, panelCoords: false };
+            neg: removeTokens(req.neg, ['unfinished', 'blurry', 'monochrome', 'greyscale', 'sketch']), slots,
+            useCoords: !!req.split && !!req.useCoords, panelCoords: !!req.split && !!req.panelCoords };
     }
     const withGenre = (req, img) => {
         const g = genreTags(img);
@@ -2511,6 +2759,13 @@ Rules
     }
 
     const spaceNum = t => typeof t === 'string' ? t.replace(/(?<=[A-Za-z][^,+:\n]*\d)::/g, ' ::') : t;
+    const REF_POW = 10;
+    const refPowOf = v => Math.min(10, Math.max(1, Math.round(Number(v) || REF_POW)));
+    function refVals(model, pow) {
+        if (pow == null) return { str: 1, sec: 0 };
+        const r = refPowOf(pow) / 10;
+        return /^nai-diffusion-5/.test(String(model ?? '')) ? { str: r, sec: 0 } : { str: 1, sec: Math.round((1 - r) * 100) / 100 };
+    }
     function naiBody(req, seed, s = st.set) {
         req = { ...req, base: spaceNum(req.base), neg: spaceNum(req.neg), slots: (req.slots ?? []).map(sl => ({ ...sl, prompt: spaceNum(sl.prompt), uc: spaceNum(sl.uc) })) };
         const cap = slotCapOf(s.model);
@@ -2571,13 +2826,16 @@ Rules
                 negative_prompt: req.neg,
             },
         };
-        if (req.ref) Object.assign(body.parameters, {
-            director_reference_images: [req.ref],
-            director_reference_descriptions: [{ caption: { base_caption: 'character', char_captions: [] }, legacy_uc: false }],
-            director_reference_information_extracted: [1],
-            director_reference_strength_values: [1],
-            director_reference_secondary_strength_values: [0],
-        });
+        if (req.ref) {
+            const rv = refVals(s.model, req.refPow);
+            Object.assign(body.parameters, {
+                director_reference_images: [req.ref],
+                director_reference_descriptions: [{ caption: { base_caption: req.refCap || 'character', char_captions: [] }, legacy_uc: false }],
+                director_reference_information_extracted: [1],
+                director_reference_strength_values: [rv.str],
+                director_reference_secondary_strength_values: [rv.sec],
+            });
+        }
         return body;
     }
 
@@ -2629,10 +2887,11 @@ Rules
         throw new Error('NAI 응답이 그림이 아닙니다.');
     }
 
-    function naiError(status, text) {
+    function naiError(status, text, ref = false) {
         let msg = String(text ?? '').slice(0, 400);
         try { msg = JSON.parse(msg).message || msg; } catch {}
         const why = status === 401 ? 'NAI 키가 맞지 않습니다. 삽화 › 준비에서 키를 확인해 주세요.'
+            : status === 402 && ref ? 'Anlas 가 모자랍니다. 인물 레퍼런스를 넣은 그림은 한 장에 Anlas 가 더 듭니다.'
             : status === 402 ? 'Anlas 가 모자라거나 구독이 필요합니다. 스텝 28 이하 · 1장 · 1024×1024 이하는 Opus 무료입니다.'
             : status === 429 ? 'NAI 가 동시에 하나만 받습니다. 잠시 뒤 다시 시도합니다.'
             : status === 400 ? 'NAI 가 요청을 거절했습니다. 프롬프트나 모델 설정을 확인해 주세요.'
@@ -2804,7 +3063,7 @@ Rules
             if (res.ok) {
                 try { return await firstImage(buf); } catch (error) { console.warn(LOG, 'NAI image', error); throw naiOddError(); }
             }
-            const error = naiError(res.status, new TextDecoder().decode(buf));
+            const error = naiError(res.status, new TextDecoder().decode(buf), !!body?.parameters?.director_reference_images);
             if (stopped()) throw stopError();
             if (res.status === 429 && attempt < 3) { await sleep(4000 + attempt * 3000); continue; }
             if (naiUnsureStatus(res.status)) { console.warn(LOG, 'NAI unsure', error); throw naiUnsure(res.status); }
@@ -2812,6 +3071,51 @@ Rules
         }
     }
 
+
+    const refLost = new WeakSet();
+    async function callNaiRef(body, stopped, onStep) {
+        try { return await callNai(body, stopped, onStep); } catch (error) {
+            if (error?.status !== 400 || !body?.parameters?.director_reference_images || stopped()) throw error;
+            console.warn(LOG, 'ref refused, retry without ref', error);
+            for (const k of Object.keys(body.parameters)) if (k.startsWith('director_reference_')) delete body.parameters[k];
+            const img = await callNai(body, stopped, onStep);
+            refLost.add(body);
+            return img;
+        }
+    }
+    const REF_LOST_MSG = 'NAI 가 이 모델에서 인물 레퍼런스를 받지 않아 레퍼런스 없이 그렸습니다.';
+    const refPngs = new Map();
+    async function withRef(req, chaId) {
+        try {
+            if (!req || typeof req !== 'object' || !chaId) return req;
+            const cast = await loadCast(chaId);
+            if (!cast?.refOn) return req;
+            const list = cast.list ?? [];
+            const who = new Set(Array.isArray(req.refWho) ? req.refWho : []);
+            if (!who.size) for (const sl of req.slots ?? []) for (const n of String(sl?.name ?? '').split(' · ')) {
+                const e = list.find(x => x.name && x.name.toLowerCase() === n.trim().toLowerCase());
+                if (e) who.add(e.id);
+            }
+            let e = null;
+            for (const id of who) {
+                const x = list.find(y => y.id === id);
+                if (x?.ref?.path) { e = x; break; }
+            }
+            if (!e) return req;
+            let png = refPngs.get(e.ref.path);
+            if (!png) {
+                png = acPng64(e.ref.path);
+                refPngs.set(e.ref.path, png);
+                png.catch(() => refPngs.delete(e.ref.path));
+                while (refPngs.size > 8) refPngs.delete(refPngs.keys().next().value);
+            }
+            const ref = await png;
+            return { ...req, ref, refCap: e.ref.kind === 'both' ? 'character&style' : 'character', refPow: refPowOf(e.ref.pow) };
+        } catch (error) {
+            console.warn(LOG, 'ref', error);
+            return req;
+        }
+    }
 
     async function toWebp(bytes) {
         try {
@@ -3100,6 +3404,10 @@ Rules
     const TALK_ASSET_RE = /^nc_tk[a-z0-9]{12}$/;
     const TALK_FRESH = 120000;
     const isTalkAsset = name => TALK_ASSET_RE.test(String(name ?? '').toLowerCase());
+    const REF_PRE = 'nc_rf';
+    const REF_ASSET_RE = /^nc_rf[a-z0-9]{12}$/;
+    const isRefAsset = name => REF_ASSET_RE.test(String(name ?? '').toLowerCase());
+    const isSideAsset = name => isTalkAsset(name) || isRefAsset(name);
     const talkAssetAt = name => parseInt(String(name).slice(TALK_PRE.length, TALK_PRE.length + 8), 36) || 0;
     async function talkAssetAdd(o, path, ext) {
         if (!o || !Number.isInteger(o.ci) || !path) return '';
@@ -3148,12 +3456,14 @@ Rules
         job.at = Date.now();
         job.step = null;
         const seed = randSeed();
-        const body = naiBody(req, seed, { ...st.set, model: talkNaiModelOf() });
+        const body = naiBody(await withRef(req, o?.chaId), seed, { ...st.set, model: talkNaiModelOf() });
+        if (job.stop) throw stopError();
         job.steps = Math.max(1, Number(body.parameters?.steps) || 28);
-        const work = callNai(body, () => job.stop, ix => { if (job.stage === 1) job.step = Math.max(job.step ?? -1, ix); });
+        const work = callNaiRef(body, () => job.stop, ix => { if (job.stage === 1) job.step = Math.max(job.step ?? -1, ix); });
         work.catch(() => {});
         let bytes = await Promise.race([work, job.halt]);
         if (job.stop) throw stopError();
+        if (refLost.has(body)) tellOnce('reflost:' + body.model, '이매진: ' + REF_LOST_MSG);
         let ext = isWebp(bytes) ? 'webp' : 'png';
         if (st.set.talkWebp !== false && ext === 'png') {
             const w = await Promise.race([toWebp(bytes), job.halt]);
@@ -3181,7 +3491,8 @@ ${sceneText(chat, idx, input)}`);
             + `\n\n# TALK SCENE\nThis is a one-on-one spoken conversation between ${st.persona?.name || 'User'} and ${name}. Draw the moment of the target message as 1 image${isIllust() ? '' : ' (one comic page)'} with ${name} as the main subject.`;
         return { system: comicSystem(false, !!input, false, false, 1), user, sc, msgs, idx };
     }
-    const talkPlanBad = v => Array.isArray(v.images) && v.images.some(x => x && typeof x === 'object') ? '' : '모델이 그림 연출을 돌려주지 않았습니다.';
+    const talkPlanBad = v => !(Array.isArray(v.images) && v.images.some(x => x && typeof x === 'object')) ? '모델이 그림 연출을 돌려주지 않았습니다.'
+        : fewPanels(v) ? FEW_PANELS : '';
     function talkPlanOf(text) {
         try {
             const v = parseJson(text, 'images');
@@ -3270,9 +3581,11 @@ ${t.user}` : null;
             if (job.stop) throw stopError();
             if (sc.rest.length && Array.isArray(plan?.state?.cast)) plan.state.cast = plan.state.cast.filter(raw => !sc.rest.includes(findCast(cast, raw?.name)));
             state.wear ??= {};
+            const ids0 = new Set(cast.list.map(e => e.id));
             const fresh = await resolveUnknown(char, plan, cast, state, here, job);
             if (job.stop) throw stopError();
             if (applyState(plan, cast, state, fresh, null) || fresh.size || fresh.changed) await saveCast(chaId, cast);
+            refNew(chaId, o.ci, cast, ids0);
             const imgs = (Array.isArray(plan.images) ? plan.images : []).filter(x => x && typeof x === 'object').slice(0, 1)
                 .map(img => tidy(plan.genre) && !tidy(img.genre) ? { ...img, genre: plan.genre } : img);
             if (!imgs.length) throw new Error('모델이 그림 연출을 돌려주지 않았습니다.');
@@ -3403,7 +3716,7 @@ ${t.user}` : null;
                 if (raw) {
                     try {
                         const v = parseJson(raw, 'images');
-                        if (Array.isArray(v?.images) && v.images.some(x => x && typeof x === 'object')) { plan = v; cogen = true; }
+                        if (Array.isArray(v?.images) && v.images.some(x => x && typeof x === 'object') && !fewPanels(v)) { plan = v; cogen = true; }
                     } catch (error) { console.warn(LOG, 'cogen plan', error?.message ?? error); }
                     console.log(LOG, 'cogen plan', cogen ? `${plan.images.length} image(s)` : `broken → ask (${raw.length}자, ${got?.closed ? 'closed' : 'not closed'})`);
                 } else if (!job.only && st.set.cogen) console.log(LOG, 'cogen plan', 'none in reply → ask');
@@ -3411,15 +3724,17 @@ ${t.user}` : null;
                 console.log(LOG, 'scene', sc.all ? `(all ${sc.scene.length})` : `${sc.scene.map(e => e.key).join(', ')} | other ${sc.rest.length}`);
                 if (cogen) job.n = Math.max(1, plan.images.filter(x => x && typeof x === 'object').length);
                 else plan = await askJson(comicSystem(emphasize, !!input && !emphasize, !!redo, !!prev, job.n), comicUser(char, chat, idx, cast, state, st.persona?.name, input, emphasize, redo, prev, sc), 'images',
-                    v => Array.isArray(v.images) && v.images.some(x => x && typeof x === 'object') ? '' : '모델이 그림 연출을 돌려주지 않았습니다.');
+                    talkPlanBad);
                 if (busy.stop) throw stopError();
                 if (emphasize) console.log(LOG, 'focus', plan.focus ?? '(none)');
                 if (sc.rest.length && Array.isArray(plan?.state?.cast)) plan.state.cast = plan.state.cast.filter(raw => !sc.rest.includes(findCast(cast, raw?.name)));
                 state.wear ??= {};
+                const ids0 = new Set(cast.list.map(e => e.id));
                 const fresh = await resolveUnknown(char, plan, cast, state, job.ci === await api.getCurrentCharacterIndex());
                 if (busy.stop) throw stopError();
                 if (old?.images?.length) re = { bg: bgText(old.plan?.state?.background) };
                 if (applyState(plan, cast, state, fresh, re) || fresh.size || fresh.changed) await saveCast(chaId, cast);
+                refNew(chaId, job.ci, cast, ids0);
                 stateChanged = true;
                 let images = (Array.isArray(plan.images) ? plan.images : []).filter(x => x && typeof x === 'object');
                 if (!images.length) throw new Error('모델이 그림 연출을 돌려주지 않았습니다.');
@@ -3454,23 +3769,27 @@ ${t.user}` : null;
             busy.est.n = reqs.length;
             const out = [];
             let firstBytes = null;
+            let lost = 0;
             for (let i = 0; i < reqs.length; i++) {
                 busy.i = i + 1;
                 busy.at = Date.now();
                 render();
                 if (busy.stop) throw stopError();
                 const seed = randSeed();
-                const body = naiBody(reqs[i], seed);
+                const rq = await Promise.race([withRef(reqs[i], chaId), busy.halt]);
+                if (busy.stop) throw stopError();
+                const body = naiBody(rq, seed);
                 const nth = i + 1;
                 busy.step = null;
                 busy.steps = Math.max(1, Number(body.parameters?.steps) || 28);
-                const work = callNai(body, () => busy.stop, ix => {
+                const work = callNaiRef(body, () => busy.stop, ix => {
                     if (busy.i !== nth || busy.stage !== 1) return;
                     busy.step = Math.max(busy.step ?? -1, ix);
                 });
                 work.catch(() => {});
                 let bytes = await Promise.race([work, busy.halt]);
                 if (busy.stop) throw stopError();
+                if (refLost.has(body)) lost++;
                 let ext = isWebp(bytes) ? 'webp' : 'png';
                 if (st.set.webp && ext === 'png') {
                     const w = await Promise.race([toWebp(bytes), busy.halt]);
@@ -3520,6 +3839,10 @@ ${t.user}` : null;
             failed.delete(key);
             st.ok = true;
             st.note = `${out.length}장을 그려 ${char.type === 'group' ? '패널 기록에' : '봇에'} 저장했습니다.`;
+            if (lost) {
+                st.note += ' ' + REF_LOST_MSG;
+                if (!ui.root?.isConnected) tellOnce('reflost:' + (st.set.model ?? ''), '이매진: ' + REF_LOST_MSG);
+            }
         } catch (error) {
             if (error.isStop) st.note = '중단했습니다.';
             else {
@@ -3736,7 +4059,19 @@ ${t.user}` : null;
     }
 
     const autoSeen = new Map();
-    const seenKeyOf = (ev, msg) => `${ev.char?.chaId}|${chatKeyOf(ev.chat, ev.chatIndex)}|${msgKeyOf(msg, ev.messageIndex, ev.chat.message)}`;
+    const seenKeyOf = (owner, ev, msg) => `${owner}|${chatKeyOf(ev.chat, ev.chatIndex)}|${msgKeyOf(msg, ev.messageIndex, ev.chat.message)}`;
+    async function ownerOf(ev) {
+        const own = ev?.char?.chaId;
+        if (ev?.char?.type === 'group') return own;
+        const at = await chaIdOfIndex(ev?.characterIndex);
+        if (!own) return at || own;
+        if (!at || at === own) return own;
+        try {
+            const c = await api.getCharacterFromIndex(ev.characterIndex);
+            if (c?.type === 'group' && c.chaId) return c.chaId;
+        } catch (error) { console.warn(LOG, 'owner', error); }
+        return own;
+    }
     function markSeen(key, hash) {
         autoSeen.set(key, hash);
         if (autoSeen.size > 500) autoSeen.delete(autoSeen.keys().next().value);
@@ -3754,17 +4089,19 @@ ${t.user}` : null;
     }
     async function onOutput(ev) {
         try {
-            if (!autoImgOf(ev?.char?.chaId) || !setupDone() || await retired()) return;
+            if (!setupDone()) return;
+            const owner = await ownerOf(ev);
+            if (!(await autoImgEv(ev, owner)) || await retired()) return;
             const { characterIndex: ci, chatIndex: chi, messageIndex } = ev ?? {};
             const msg = ev?.chat?.message?.[messageIndex];
             if (!msg || msg.role !== 'char' || !Number.isInteger(ci) || !Number.isInteger(chi)) return;
             const key = msgKeyOf(msg, messageIndex, ev.chat.message);
             const hash = msgHash(msg);
-            const seenKey = seenKeyOf(ev, msg);
+            const seenKey = seenKeyOf(owner, ev, msg);
             if (ns.got || Date.now() < ns.mute) { markSeen(seenKey, hash); return; }
             if (ns.armed) return;
             if (autoSeen.get(seenKey) === hash) return;
-            const recs = await loadRecs(ev.char?.chaId);
+            const recs = await loadRecs(owner);
             if (recs[recKeyIn(recs, ev.chat, key, messageIndex, chi)]?.hash === hash) return;
             if (!(await naiKey())) { tellOnce('nokey', NO_KEY_AUTO); return; }
             if (autoSeen.get(seenKey) === hash) return;
@@ -3779,7 +4116,7 @@ ${t.user}` : null;
     const COGEN_WAIT = 10 * 60 * 1000;
     async function onFinalOutput(ev) {
         cogenLive = 0;
-        try { await blkClaim(ev?.char?.chaId, ev?.chat, ev?.messageIndex); } catch (error) { console.warn(LOG, 'blk claim', error); }
+        try { await blkClaim(await ownerOf(ev), ev?.chat, ev?.messageIndex); } catch (error) { console.warn(LOG, 'blk claim', error); }
         return onOutput(ev);
     }
     function onOutputText(content) {
@@ -3814,7 +4151,7 @@ ${t.user}` : null;
             cogenLive = 0;
         }
         try { await blkClaim(ev.char?.chaId, ev.chat, ev.messageIndex); } catch (error) { console.warn(LOG, 'blk claim', error); }
-        if (!autoImgOf(ev.char?.chaId) || !setupDone()) return;
+        if (!setupDone() || !(await autoImgEv(ev))) return;
         await onOutput(ev);
     }
     function stripProcess(text) {
@@ -4347,7 +4684,7 @@ ${plan}
         try {
             const ev = await latestOf();
             const msg = ev?.chat.message[ev.messageIndex];
-            if (msg) markSeen(seenKeyOf(ev, msg), msgHash(msg));
+            if (msg) markSeen(seenKeyOf(await ownerOf(ev), ev, msg), msgHash(msg));
         } catch (error) { console.warn(LOG, 'nsfw seen', error); }
         ns.got = false;
         ns.mute = Date.now() + 10000;
@@ -5867,6 +6204,80 @@ details.joined pre{max-height:260px;overflow:auto;margin:6px 0 0;padding:10px 12
 .menu .del{color:var(--bad)}
 .menu .del.armed{color:#fff;font-weight:700;background:var(--bad)}
 .menu .del.armed small{color:#ffe1de}
+/* 5.125.0 인물 레퍼런스 (이매진 바 칩 · 이름 동그라미 · 카드 칸 · 바꾸기 창) */
+.ix .cc{position:relative}
+.ix .cc-av{position:relative}
+.ix .cl-say small .rf-run{font-size:inherit}
+.ix .rf-sep{flex:none;align-self:stretch;width:1px;margin:3px 2px;background:var(--line2)}
+.ix .cl-chip.rf-pr{display:inline-flex;align-items:center;gap:6px;padding-left:6px;white-space:nowrap}
+.ix .cl-chip.rf-pr[aria-pressed="true"]{color:var(--accent2);background:#fff;border-color:var(--accent)}
+.ix .rf-pip{position:relative;flex:none;width:22px;height:13px;background:var(--line2);border-radius:7px;transition:background .15s}
+.ix .rf-pip::after{content:"";position:absolute;top:2px;left:2px;width:9px;height:9px;background:#fff;border-radius:50%;box-shadow:0 1px 1px rgba(0,0,0,.25);transition:left .15s}
+.ix .cl-chip.rf-pr[aria-pressed="true"] .rf-pip{background:var(--accent)}
+.ix .cl-chip.rf-pr[aria-pressed="true"] .rf-pip::after{left:11px}
+.ix .rf-run{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;font-size:.74rem}
+.ix .rf-run-t{font-weight:600;color:var(--ink);white-space:nowrap}
+.ix .cc-sum.rf-busytx{font-weight:600;color:var(--accent2)}
+.ix .rf-bar{position:relative;flex:none;display:block;width:72px;height:6px;overflow:hidden;background:var(--paper3);border-radius:3px}
+.ix .rf-bar.rf-wide{width:100%;height:8px;border-radius:4px}
+.ix .rf-bar>i{position:absolute;top:0;bottom:0;left:0;width:calc(var(--p,0) * 1%);overflow:hidden;background:var(--accent);border-radius:inherit;transition:width .08s linear}
+.ix .rf-bar>i::after{content:"";position:absolute;inset:0;background:linear-gradient(100deg,transparent 20%,rgba(255,255,255,.45) 50%,transparent 80%);transform:translateX(-100%);animation:ix-shine 1.6s ease-in-out infinite}
+.ix .cc-av.rf-has{box-shadow:0 0 0 2px #fff,0 0 0 3.5px var(--cc,var(--accent))}
+.ix .cc-av.rf-gen,.ix .cc-av.rf-wait{box-shadow:none}
+.ix .cc-av.rf-has img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:50% 12%;border-radius:50%}
+.ix .rf-dim{filter:grayscale(1);opacity:.45}
+.ix .rf-x{position:absolute;inset:0;display:grid;place-items:center;font-size:.62rem;font-weight:700;color:#fff;background:rgba(31,45,69,.5);border-radius:50%}
+.ix .cc-av.rf-gen::before{content:"";position:absolute;inset:-5px;border-radius:50%;background:conic-gradient(var(--accent) calc(var(--p,0) * 1%),var(--paper3) 0);-webkit-mask:radial-gradient(farthest-side,transparent calc(100% - 3px),#000 calc(100% - 2.5px));mask:radial-gradient(farthest-side,transparent calc(100% - 3px),#000 calc(100% - 2.5px))}
+.ix .cc-av.rf-wait::before{content:"";position:absolute;inset:-5px;border:2px dashed var(--accent);border-radius:50%;animation:rf-spin 4s linear infinite}
+@keyframes rf-spin{to{transform:rotate(360deg)}}
+.ix .menu.rf-menu{position:absolute;top:52px;left:8px;z-index:6;width:min(280px,calc(100% - 16px));overflow:hidden;box-shadow:0 12px 30px rgba(15,23,42,.2)}
+.ix .rf-ref{position:relative;display:grid;grid-template-columns:72px minmax(0,1fr);gap:12px;align-items:start}
+.ix .menu.rf-menu.rf-at-th{top:0;left:84px;width:min(280px,calc(100% - 84px))}
+.ix .rf-th{position:relative;display:grid;place-items:center;width:72px;height:96px;overflow:hidden;padding:0;font-size:.72rem;line-height:1.35;color:var(--muted);text-align:center;background:var(--paper2);border:1.5px dashed var(--line2);border-radius:10px}
+.ix .rf-th.rf-has{border:1px solid var(--line)}
+.ix .rf-th:hover:not(:disabled){border-color:var(--accent)}
+.ix .rf-th:disabled{cursor:default}
+.ix .rf-th b{display:block;font-size:1.25rem;line-height:1.2;color:var(--accent)}
+.ix img.rf-port{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:cover;object-position:50% 0}
+.ix .rf-from{position:absolute;left:4px;bottom:4px;padding:1px 5px;font-size:.6rem;font-weight:700;color:#fff;background:rgba(31,45,69,.72);border-radius:4px}
+.ix .rf-busy{position:absolute;inset:0;display:grid;place-content:center;gap:1px;font-size:.66rem;font-weight:600;line-height:1.3;color:#fff;background:rgba(31,45,69,.58)}
+.ix .rf-busy>span{font-size:1rem;font-weight:800}
+.ix .rf-r{display:grid;gap:8px;min-width:0}
+.ix .rf-r1{display:flex;align-items:center;gap:8px;min-height:30px}
+.ix .rf-stt{flex:1;min-width:0;font-size:.8rem;font-weight:700;color:var(--ink)}
+.ix .rf-stt.rf-mut{font-weight:600;color:var(--muted)}
+.ix .rf-r>.cf-seg,.ix .rf-r>.cl-chip{justify-self:start}
+.ix .rf-pow{display:flex;align-items:center;gap:8px;font-size:.76rem;color:var(--muted)}
+.ix .rf-pow input{flex:1;min-width:60px;max-width:220px;margin:0;accent-color:var(--accent)}
+.ix .rf-pow .rf-val{min-width:3em;font-weight:700;color:var(--ink);white-space:nowrap}
+.ix .rf-btns{display:flex;flex-wrap:wrap;gap:6px}
+.ix .rf-r .ix-hint{margin:0}
+@media (max-width:420px){.ix .rf-ref{grid-template-columns:60px minmax(0,1fr);gap:10px}.ix .rf-th{width:60px;height:80px}.ix .menu.rf-menu.rf-at-th{left:70px;width:calc(100% - 70px)}}
+.ix .rf-veil{position:fixed;inset:0;z-index:45;display:flex;align-items:flex-end;overflow:hidden;background:rgba(31,45,69,.42)}
+.ix .rf-sheet{display:flex;flex-direction:column;width:100%;max-height:86%;overflow:hidden;padding:14px 16px 16px;background:#fff;border-radius:14px 14px 0 0;box-shadow:0 -8px 24px rgba(15,23,42,.2)}
+.ix .rf-sheet.rf-in{animation:rf-up .25s var(--ease-out)}
+.ix .rf-sh-hd,.ix .rf-sheet>.cf-seg{flex:none}
+.ix .rf-body{flex:1 1 auto;min-height:0;overflow:auto;margin:0 -16px;padding:2px 16px 4px}
+@keyframes rf-up{from{opacity:.4;transform:translateY(40px)}}
+.ix .rf-sh-hd{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+.ix .rf-sh-hd b{flex:1;min-width:0;font-size:.92rem}
+.ix .rf-sh-x{flex:none;display:grid;place-items:center;width:30px;height:30px;padding:0;font-size:1.1rem;line-height:1;color:var(--muted);background:var(--paper2);border:0;border-radius:50%}
+.ix .rf-sheet>.cf-seg{margin-bottom:12px}
+.ix .rf-n{margin-left:5px;font-size:.72rem;opacity:.75}
+.ix .rf-gr{display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:10px}
+.ix .rf-c{display:grid;gap:4px;min-width:0;padding:0;text-align:left;background:none;border:0}
+.ix .rf-c img{display:block;width:100%;aspect-ratio:3/4;object-fit:cover;object-position:50% 0;border:2px solid transparent;border-radius:10px;outline:1px solid var(--line)}
+.ix .rf-c.rf-pick img{border-color:var(--accent);outline:2px solid var(--soft)}
+.ix .rf-c small{overflow:hidden;font-size:.68rem;color:var(--muted);text-overflow:ellipsis;white-space:nowrap}
+.ix .rf-c.rf-pick small{font-weight:700;color:var(--accent2)}
+.ix .rf-drop{display:grid;place-items:center;gap:6px;padding:26px 12px;font-size:.8rem;line-height:1.55;color:var(--muted);text-align:center;background:var(--paper2);border:1.5px dashed var(--line2);border-radius:12px}
+.ix .rf-drop b{color:var(--ink)}
+.ix label.rf-drop{cursor:pointer}
+.ix label.rf-drop:hover{border-color:var(--accent)}
+.ix img.rf-prev{display:block;width:90px;aspect-ratio:3/4;object-fit:cover;object-position:50% 0;border:1px solid var(--line);border-radius:10px}
+.ix .rf-sh-ft{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:14px;padding-top:12px;border-top:1px solid var(--paper3)}
+.ix .rf-sp{flex:1;min-width:140px;font-size:.74rem;line-height:1.5;color:var(--muted)}
+.ix .rf-sp b{color:var(--ink)}
 .ix-msg.ok-box{color:#17603a;border-left-color:var(--good);background:#f3faf5}
 .wd{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(0,1fr);gap:6px 8px;align-items:center}
 .wd-h{font-size:.72rem;font-weight:700;color:var(--muted)}
@@ -7879,6 +8290,12 @@ details.joined pre{max-height:260px;overflow:auto;margin:6px 0 0;padding:10px 12
     }
 
     const DOT_COLORS = ['#00b4ff', '#ff6fa5', '#a78bfa', '#ff914d', '#00e08a', '#facc15', '#f87171', '#38bdf8'];
+    const moveSlot = (sl, xy) => { sl.x = xy.x; sl.y = xy.y; };
+    const coordChipName = (sl, k) => {
+        const no = (Number.isInteger(sl.panel) ? sl.panel : k) + 1, name = String(sl.name ?? '');
+        return sl.emph ? `${no}컷 강조${name ? ` (${name})` : ''}` : `${no}컷${name ? ` ${name}` : ''}`;
+    };
+
     function renderCoord(req, locked) {
         const multi = (req.panels ?? 1) !== 1;
         if (multi && !req.panelCoords) return null;
@@ -7887,8 +8304,7 @@ details.joined pre{max-height:260px;overflow:auto;margin:6px 0 0;padding:10px 12
         const free = coordsOn(req);
         const box = h('div', { class: 'co' });
         const G = gridOfReq(req);
-        const rw = Number(req.w) > 0 && Number(req.h) > 0 ? req.w / req.h : 1;
-        const cw = Math.round(170 * Math.max(1, rw) / G.cols), ch = Math.round(170 * Math.max(1, 1 / rw) / G.rows);
+        const cw = 34, ch = 34;
         const plStyle = `grid-template-columns:repeat(${G.cols},${cw}px);grid-template-rows:repeat(${G.rows},${ch}px)`;
         const josa = (code, withB, noB) => /[013678]$/.test(code) ? withB : noB;
         const axisHint = `A~${CELL_COLS[G.cols - 1]} 는 왼쪽에서 오른쪽, 1~${G.rows}${josa(String(G.rows), "은", "는")} 위에서 아래`;
@@ -7901,7 +8317,11 @@ details.joined pre{max-height:260px;overflow:auto;margin:6px 0 0;padding:10px 12
                 const here = free ? chars.map((sl, k) => [sl, k]).filter(([sl]) => cellOf(sl.x, sl.y, G) === code) : [];
                 cells.push(h('button', {
                     class: 'co-c', type: 'button', title: code, 'aria-label': `${code} 칸`, disabled: !free || !!locked,
-                    onclick: () => { const xy = xyOfCell(code, G); chars[act].x = xy.x; chars[act].y = xy.y; paint(); },
+                    onclick: () => {
+                        const xy = xyOfCell(code, G);
+                        moveSlot(chars[act], xy);
+                        paint();
+                    },
                 }, here.map(([, k]) => h('i', { class: 'co-d', style: `background:${DOT_COLORS[k % DOT_COLORS.length]}` }, String(k + 1)))));
             }
             add(box,
@@ -7913,9 +8333,9 @@ details.joined pre{max-height:260px;overflow:auto;margin:6px 0 0;padding:10px 12
                             class: 'co-chip' + (free && k === act ? ' on' : ''), type: 'button', disabled: !free || !!locked,
                             onclick: () => { act = k; paint(); },
                         }, h('i', { class: 'co-d', style: `background:${DOT_COLORS[k % DOT_COLORS.length]}` }, String(k + 1)),
-                            `${multi ? `${k + 1}컷${sl.name ? ` (${sl.name})` : ''}` : sl.name || '인물'}${free ? ` · ${cellOf(sl.x, sl.y, G)}` : ''}`)),
+                            `${multi ? coordChipName(sl, k) : sl.name || '인물'}${free ? ` · ${cellOf(sl.x, sl.y, G)}` : ''}`)),
                         h('p', { class: 'ix-hint', style: 'margin:0' }, free && multi
-                            ? `점을 고른 뒤 칸을 누르면 그 컷의 장면이 페이지의 그 자리로 옮겨 갑니다. ${axisHint}입니다. 컷 칸 모양은 NAI 가 정합니다.`
+                            ? `점은 인물 한 명의 자리입니다. 점을 고른 뒤 칸을 누르면 그 인물만 그 자리로 옮겨 갑니다. 같은 컷 인물은 그 컷이 놓인 자리 안에 두세요. 프롬프트 맨 앞의 위치 글은 그대로 남으니, 컷 자리를 바꾸려면 칸 글을 직접 고쳐 주세요. ${axisHint}입니다. 컷 칸 모양은 NAI 가 정합니다.`
                             : free
                             ? `점을 고른 뒤 칸을 누르면 그 인물이 그 자리로 옮겨 갑니다. ${axisHint}이고 ${centerCell(G)}${josa(centerCell(G), "이", "가")} 가운데입니다.`
                             : '인물이 1명이면 자리를 따로 정하지 않습니다. 이때 인물은 대개 그림 가운데에 그려집니다.'))));
@@ -7969,10 +8389,13 @@ details.joined pre{max-height:260px;overflow:auto;margin:6px 0 0;padding:10px 12
             add(box,
                 h('h3', null, '본 프롬프트'),
                 h('textarea', { class: 'cf-ta', disabled, oninput: e => { req.base = e.target.value; } }, req.base),
-                ...(req.slots ?? []).flatMap((sl, k) => [
-                    h('h3', null, `칸 ${k + 1} · ${sl.kind === 'char' ? sl.name || '인물' : sl.kind === 'panel' ? `컷${sl.name ? ' · ' + sl.name : ''}` : sl.kind === 'narration' ? '나레이션' : '말풍선'}`),
-                    h('textarea', { class: 'cf-ta', disabled, oninput: e => { sl.prompt = e.target.value; } }, sl.prompt),
-                ]),
+                ...(req.slots ?? []).flatMap((sl, k) => {
+                    const ta = h('textarea', { class: 'cf-ta', disabled, oninput: e => { sl.prompt = e.target.value; } }, sl.prompt);
+                    return [
+                        h('h3', null, `칸 ${k + 1} · ${sl.kind === 'char' ? sl.name || '인물' : sl.kind === 'panel' ? `${Number.isInteger(sl.panel) ? `${sl.panel + 1}` : ''}컷${sl.emph ? ' 강조' : ''}${sl.name ? ' · ' + sl.name : ''}` : sl.kind === 'narration' ? '나레이션' : '말풍선'}`),
+                        ta,
+                    ];
+                }),
                 renderCoord(req, disabled),
                 h('h3', null, '부정 프롬프트'),
                 h('textarea', { class: 'cf-ta', disabled, oninput: e => { req.neg = e.target.value; } }, req.neg),
@@ -8192,7 +8615,12 @@ details.joined pre{max-height:260px;overflow:auto;margin:6px 0 0;padding:10px 12
         for (const id of snap.ids ?? []) {
             const at = snap.list.findIndex(x => x.id === id), cur = list.findIndex(x => x.id === id);
             if (at < 0) continue;
-            if (cur >= 0) { list[cur] = copy(snap.list[at]); continue; }
+            if (cur >= 0) {
+                const now = list[cur];
+                list[cur] = copy(snap.list[at]);
+                for (const k of ['ref', 'refNo', 'refHold']) { if (k in now) list[cur][k] = now[k]; else delete list[cur][k]; }
+                continue;
+            }
             voice?.voiceGone?.(snap.chaId, [snap.list[at].name, snap.list[at].key], false);
             let pos = 0;
             for (let i = at - 1; i >= 0; i--) { const j = list.findIndex(x => x.id === snap.list[i].id); if (j >= 0) { pos = j + 1; break; } }
@@ -8326,6 +8754,7 @@ Return JSON only: {"kind":""}`;
         for (const e of ents) {
             if (!v.cast.list.includes(e)) continue;
             if (isPersona(e)) { no.push(`${josa(e.name, '은', '는')} 페르소나라서 지우지 않습니다.`); continue; }
+            refStopOne(e.id, v.chaId);
             const f = castVoiceOf(v, e, true);
             if (f && !f.persona && takeVoice(v, f.name, snap)) voices++;
             voice?.voiceGone?.(v.chaId, [e.name, e.key]);
@@ -8488,7 +8917,7 @@ Return JSON only: {"kind":""}`;
                 if (!gone.length) { castSay(L, null, `지울 엑스트라를 찾지 못했습니다.${keepTxt}`); return; }
                 const snap = castSnap(cv);
                 const res = castDelete(cv, gone, snap);
-                if (res.del.length) { castChanged(); writeVarsSoon(cv); }
+                if (res.del.length) { castChanged(); writeVarsSoon(cv); void refPrune(cv.chaId); }
                 castSay(L, null, `엑스트라 ${gone.length}명을 지웠습니다: ${nameList(gone)}.${res.voices ? ` 목소리 ${res.voices}개도 함께 지웠습니다.` : ''}${keepTxt} 이야기에 다시 나오면 그릴 때 다시 생깁니다. 정리는 채팅에서 생긴 인물만 지웁니다.`, res.del.length ? snap : null);
                 return;
             }
@@ -8498,6 +8927,7 @@ Return JSON only: {"kind":""}`;
             if (!cv) return void moved();
             const snap = castSnap(cv);
             const res = r.understood === false || !r.entries.length ? { changed: false, text: '' } : castPatch(cv, r.entries, snap);
+            if (res.changed) void refPrune(cv.chaId);
             if (!res.changed && !res.text) castSay(L, null, '무슨 뜻인지 못 알아들었습니다. 바꾼 것은 없습니다. 예: 「모든 인물 머리 다 지워줘」', null, true);
             else castSay(L, null, res.text || '바꾼 것은 없습니다.', res.changed ? snap : null, !res.changed);
         } catch (error) {
@@ -8536,8 +8966,10 @@ Return JSON only: {"kind":""}`;
                 castSay(L, null, ok ? '되돌렸습니다.' : '다른 채팅으로 바뀌어 되돌리지 못했습니다.', null, !ok);
                 renderNow();
             },
-        }, '↶ 되돌리기') : null;
-        const small = L.ask || undo ? h('small', null, L.ask ? ['방금: ', h('q', null, L.ask)] : null, undo) : null;
+            title: L.res.carry ? `되돌릴 작업: ${L.res.carry}` : null,
+        }, L.res.carry ? '↶ 앞 작업 되돌리기' : '↶ 되돌리기') : null;
+        const rfRun = ctx.group || ctx.vm ? null : refRunBit(v);
+        const small = L.ask || undo || rfRun ? h('small', null, L.ask ? ['방금: ', h('q', null, L.ask)] : null, undo, rfRun) : null;
         const topBtn = cmdBusy ? h('button', { class: 'ix-btn sm warn', type: 'button', onclick: stopCmd }, '■ 멈추기')
             : lore && pre ? h('button', { class: 'ix-btn sm warn', type: 'button', onclick: go }, '■ 멈추기')
             : pre ? h('button', { class: 'ix-btn sm main', type: 'button', disabled: ctx.off, onclick: go }, '📖 등장인물 분석')
@@ -8551,6 +8983,7 @@ Return JSON only: {"kind":""}`;
             cmdBusy ? h('div', { class: 'cl-run' }) : null,
             !ctx.vm && st.lore ? progBar(st.lore, true) : null,
             showTools ? h('div', { class: 'cl-ex' },
+                ...(ctx.group || ctx.vm ? [] : refBarBits(v)),
                 noLore ? null
                     : lore ? h('button', { class: 'cl-chip stop', type: 'button', onclick: go }, '■ 분석 멈추기')
                     : h('button', { class: 'cl-chip out', type: 'button', disabled: ctx.off || cmdBusy, title: ctx.vm ? '봇 설명 · 첫 메시지 · 로어북에서 인물마다 목소리를 다시 정합니다' : ctx.tm ? '인물을 다시 읽고 목소리도 다시 정합니다' : '봇 설명 · 첫 메시지 · 로어북 · 페르소나에서 인물을 다시 읽습니다', onclick: go }, '📖 다시 분석'),
@@ -8584,7 +9017,7 @@ Return JSON only: {"kind":""}`;
 
     function renderCast() {
         const v = st.view;
-        const pane = h('section', { class: 'ix-pane' });
+        const pane = h('section', { class: 'ix-pane', onclick: () => { if (ui.rfMenu) { ui.rfMenu = null; renderNow(); } } });
         if (!v) { noChat(pane); return pane; }
         v.state.wear ??= {};
         ui.castOpen ??= new Set(v.cast.list.length === 1 ? [v.cast.list[0].id] : []);
@@ -8630,11 +9063,14 @@ Return JSON only: {"kind":""}`;
         const HUES = ['#3d5afe', '#c2185b', '#00897b', '#ef6c00', '#7b1fa2', '#2e7d32', '#0277bd', '#6d4c41'];
         const open = ui.castOpen;
         const initial = name => (name || '?').trim().charAt(0).toUpperCase() || '?';
+        const refUi = !vm && !v.group;
+        if (ui.rfMenu && (!refUi || !v.cast.list.some(x => x.id === ui.rfMenu))) ui.rfMenu = null;
         v.cast.list.forEach((e, n) => {
             const now = (sv.state.wear ??= {})[e.id] ?? {};
             const isOpen = open.has(e.id);
-            const flip = () => { isOpen ? open.delete(e.id) : open.add(e.id); renderNow(); };
-            const av = h('span', { class: 'cc-av', 'aria-hidden': 'true' }, initial(e.name));
+            const flip = () => { isOpen ? open.delete(e.id) : open.add(e.id); if (ui.rfMenu === e.id) ui.rfMenu = null; renderNow(); };
+            const av = refUi ? refAvatar(sv, e, initial) : h('span', { class: 'cc-av', 'aria-hidden': 'true' }, initial(e.name));
+            const rfGen = refUi && refCur(sv.chaId, e.id), rfBusy = rfGen || (refUi && refWait(sv.chaId, e.id));
             const nm = h('span', { class: 'cc-nm' }, e.name || '이름 없음');
             const sum = ['haircolor', 'hairstyle', 'top'].map(k => wearOf(e, sv.state, k)).filter(Boolean).join(' · ') || (skipAll(e) ? tidy(e.canon) : '') || (e.skip?.look ? '' : e.look) || '태그 없음';
             const changed = WEAR_KEYS.filter(k => now[k] && !skipOf(e, k)).length;
@@ -8646,7 +9082,8 @@ Return JSON only: {"kind":""}`;
                     av,
                     h('div', { class: 'cc-ti' },
                         h('b', null, nm, h('span', { class: 'cc-sx' }, e.type === 'other' && tidy(e.kind) ? '기타 · ' + tidy(e.kind) : SEX[e.type] ?? '기타'), h('span', { class: 'cc-src ' + (e.src ?? '') }, SRC[e.src] ?? e.src ?? '')),
-                        h('span', { class: 'cc-sum' }, sum)),
+                        rfBusy ? h('span', { class: 'cc-sum rf-busytx' }, rfGen ? ['🎨 레퍼런스 그리는 중 ', h('span', { 'data-gt': e.id }, refPct() + '%')] : '🎨 레퍼런스 차례 기다리는 중')
+                            : h('span', { class: 'cc-sum' }, sum)),
                     changed ? h('span', { class: 'cc-chg', title: `이 채팅에서만 기본과 다르게 적힌 칸 ${changed}개 (펼쳐서 「지금」 열을 보세요)` }, `지금 ${changed}칸`) : null,
                     h('span', { class: 'cc-sw', onclick: ev => ev.stopPropagation(), onkeydown: ev => ev.stopPropagation() },
                         h('button', {
@@ -8668,6 +9105,8 @@ Return JSON only: {"kind":""}`;
                                 const vf = castVoiceOf(sv, e, true), vgone = !!vf && !vf.persona && takeVoice(sv, vf.name, snap);
                                 voice?.voiceGone?.(sv.chaId, [e.name, e.key]);
                                 v.cast.list = v.cast.list.filter(x => x !== e);
+                                refStopOne(e.id, sv.chaId);
+                                setTimeout(() => void refPrune(sv.chaId), 600);
                                 delete liveState(sv).wear[e.id];
                                 snapMark(snap, e.id); snapMark(snap, e.id, '*');
                                 open.delete(e.id);
@@ -8704,13 +9143,14 @@ Return JSON only: {"kind":""}`;
                         },
                     }));
                 add(card, h('div', { class: 'cc-bd' },
+                    refUi ? refSec(sv, e) : null,
                     h('div', { class: 'cc-sec' },
                         h('h4', null, '이름'),
                         h('div', { class: 'cc-row' },
                             h('input', {
                                 class: 'cf-in', value: e.name, 'aria-label': '이름',
                                 oninput: ev => {
-                                    e.name = ev.target.value; nm.textContent = e.name || '이름 없음'; av.textContent = initial(e.name);
+                                    e.name = ev.target.value; nm.textContent = e.name || '이름 없음'; if (!e.ref?.path && av.firstChild) av.firstChild.textContent = initial(e.name);
                                     if (e.keyAuto) {
                                         e.key = freshKey(v.cast.list.filter(x => x !== e), keyFrom({ name: e.name }) === 'char' ? 'new_char' : keyFrom({ name: e.name }));
                                         const ki = ev.target.closest('.cc-sec')?.querySelector('.cc-key');
@@ -8774,6 +9214,7 @@ Return JSON only: {"kind":""}`;
                 voice.embed([h('div', { class: 'vf-card' }, voice.voiceRows([name], n => voiceDelBtn(sv, n)))])));
         });
         add(pane, voiceFoot());
+        if (refUi && ui.rfSheet) add(pane, refSheet(sv, HUES));
         return pane;
     }
 
@@ -8802,6 +9243,7 @@ Return JSON only: {"kind":""}`;
                 void Promise.resolve(api.pluginStorage.setItem('nc:loreRate', st.loreRate)).catch(() => {});
             }
             const cast = await loadCast(v.chaId);
+            const ids0 = new Set(cast.list.map(e => e.id));
             mergeCast(cast, fresh);
             if (cast.list.some(needKey)) {
                 try {
@@ -8814,6 +9256,7 @@ Return JSON only: {"kind":""}`;
             await saveCast(v.chaId, cast);
             writeVarsSoon(v);
             res = ['ok', `인물 ${fresh.length}명을 읽었습니다.`];
+            refNew(v.chaId, v.ci, cast, ids0);
             st.note = res[1];
             st.ok = true;
         } catch (error) {
@@ -9017,7 +9460,7 @@ Return JSON only: {"kind":""}`;
     const bkSetOnly = v => { const o = { ...v }; for (const k of BK_BOT_SET) delete o[k]; return o; };
     const bkCanon = v => Array.isArray(v) ? v.map(bkCanon) : isObj(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k, bkCanon(v[k])])) : v;
     const bkSame = (a, b) => JSON.stringify(bkCanon(a)) === JSON.stringify(bkCanon(b));
-    const bkBusyWork = () => st.jobs > 0 || !!st.busy || !!st.lore || !!acs.run || !!acs.cu || !!voice?.busy?.();
+    const bkBusyWork = () => st.jobs > 0 || !!st.busy || !!st.lore || !!acs.run || !!acs.cu || !!voice?.busy?.() || !!rfs.run;
     function bkSave(blob, name) {
         const url = URL.createObjectURL(blob);
         const a = doc.createElement('a');
@@ -9199,9 +9642,9 @@ Return JSON only: {"kind":""}`;
                 toggle(s.vars, () => setVal('vars', !s.vars))));
         const gDev = fold1('dev', '개발자 설정',
             hint1('시험할 때만 바꾸는 값입니다. 평소에는 그대로 두세요.'),
-            row('만화 좌표', '2~4컷 만화에서 컷마다 페이지 위 자리를 정해 그립니다. 기본은 켬입니다.',
-                '그림 종류가 만화일 때만 쓰입니다. 끄면 컷 배치를 NAI 에 맡깁니다. 1컷 만화 · 삽화 · 대화 앱 만화는 이 값과 상관없습니다.',
-                toggle(s.comicCoords !== false, () => setVal('comicCoords', s.comicCoords === false))));
+            row('만화 좌표', '2~4컷 만화에서 컷 배치를 고르고 인물마다 자리를 정해 그립니다. 기본은 끔입니다.',
+                '그림 종류가 만화일 때만 쓰입니다. 끄면 컷 배치를 NAI 에 맡깁니다. 삽화 · 대화 앱 만화는 이 값과 상관없습니다.',
+                toggle(s.comicCoords === true, () => setVal('comicCoords', s.comicCoords !== true))));
         const gAsset = grp('asset', '모델 · 그림체',
             hint1('애드 에셋의 연출 모델 · NAI 모델 · 그림체 · 감정은 애드 에셋 › 준비에서 고릅니다.'));
         const SECS = {
@@ -9262,6 +9705,8 @@ Return JSON only: {"kind":""}`;
         listen(doc, 'keydown', event => {
             if (event.key !== 'Escape' || event.isComposing) return;
             if ((acs.edit || acs.pe) && ui.root?.querySelector('.ac-ov')) { acs.edit = null; acs.pe = null; renderNow(); return; }
+            if (ui.rfSheet) { refSheetClose(); renderNow(); return; }
+            if (ui.rfMenu) { ui.rfMenu = null; renderNow(); return; }
             const lb = ui.root?.querySelector('.lb');
             if (lb) lb.remove(); else closePanel();
         });
@@ -9301,6 +9746,18 @@ Return JSON only: {"kind":""}`;
         return p;
     }
 
+    function chaIdOfIndex(ci) {
+        if (!Number.isInteger(ci) || ci < 0) return Promise.resolve('');
+        const hit = chaIdAt.get(ci);
+        if (hit && Date.now() - hit.t < CHA_TTL) return hit.p;
+        const p = api.getCharacterFromIndex(ci).then(c => c?.chaId ?? '', () => '');
+        chaIdAt.set(ci, { p, t: Date.now() });
+        return p;
+    }
+    async function autoImgEv(ev, owner) {
+        return autoImgOf(owner ?? await ownerOf(ev));
+    }
+
     async function refreshView() {
         if (stateTimer) flushPanelState();
         await stateWriting?.catch(() => {});
@@ -9321,7 +9778,7 @@ Return JSON only: {"kind":""}`;
             ci, chi, chaId, name: char.name, group: char.type === 'group',
             assets: [...(char.emotionImages ?? []).map(x => ({ name: x?.[0], path: x?.[1], from: 'emotion' })), ...(char.additionalAssets ?? []).map(x => ({ name: x?.[0], path: x?.[1] }))]
                 .filter(a => a.name && a.path).map(a => ({ ...a, mine: /^nc_/i.test(a.name) })),
-            chatKey: chatKeyOf(chat, chi), cast, recs, hasKey: !!key,
+            chatKey: chatKeyOf(chat, chi), cast: castCache.get(chaId) ?? cast, recs, hasKey: !!key,
             state, stateBase: JSON.parse(JSON.stringify(state)),
             hidden: botHidden(char) || st.set.assetOff.includes(chaId),
             rawMsgs: rawMsgs.map(m => ({ chatId: m?.chatId })),
@@ -10524,7 +10981,7 @@ Return JSON only: {"kind":""}`;
                 const info = new Map();
                 for (const rec of Object.values(recs)) for (const x of rec?.images ?? []) info.set(String(x?.name ?? '').toLowerCase(), { title: x.title ?? '', at: rec.at ?? 0, excerpt: rec.excerpt ?? '' });
                 const held = st.set.undo ? heldNames(recs, used) : new Set();
-                const list = (char.additionalAssets ?? []).filter(a => NC_ASSET_RE.test(ncLow(a)) && !isTalkAsset(ncLow(a)) && !used.has(ncLow(a)) && !held.has(ncLow(a)))
+                const list = (char.additionalAssets ?? []).filter(a => NC_ASSET_RE.test(ncLow(a)) && !isSideAsset(ncLow(a)) && !used.has(ncLow(a)) && !held.has(ncLow(a)))
                     .map(a => ({ name: a[0], path: a[1], ...(info.get(ncLow(a)) ?? {}) }));
                 list.sort((x, y) => (y.at ?? 0) - (x.at ?? 0));
                 found = { chaId: char.chaId, list };
@@ -10545,7 +11002,7 @@ Return JSON only: {"kind":""}`;
         const char = await api.getCharacterFromIndex(v.ci);
         if (char?.chaId !== v.chaId) throw new Error('지금 봇이 바뀌었습니다');
         const used = ncUsed(char);
-        const drop = new Set(names.map(n => String(n).toLowerCase()).filter(n => NC_ASSET_RE.test(n) && !isTalkAsset(n) && !used.has(n)));
+        const drop = new Set(names.map(n => String(n).toLowerCase()).filter(n => NC_ASSET_RE.test(n) && !isSideAsset(n) && !used.has(n)));
         const before = (char.additionalAssets ?? []).length;
         char.additionalAssets = (char.additionalAssets ?? []).filter(a => !drop.has(ncLow(a)));
         const n = before - char.additionalAssets.length;
@@ -11232,6 +11689,544 @@ Return JSON only: {"kind":""}`;
         }
         return acs.refs.get(k);
     }
+
+    const REF_FROM = { draw: '새로 그림', file: '내 파일', asset: '봇 에셋' };
+    const REF_TIP = '레퍼런스를 넣은 그림은 한 장에 Anlas +5 · 레퍼런스를 새로 그리면 삽화 한 장 값이 듭니다';
+    const REF_FRESH = 120000;
+    const REF_AGAIN = '레퍼런스를 껐다 켜면 남은 인물을 다시 그립니다';
+    const rfs = { run: null, timer: 0, times: [], later: [] };
+    const refLaterOf = chaId => rfs.later.find(x => x.chaId === chaId);
+    const refEmpties = cast => (cast?.list ?? []).filter(e => !e.ref && !e.refNo);
+    const refName = e => e?.name || e?.key || '이 인물';
+    const refCur = (chaId, id) => rfs.run?.chaId === chaId && rfs.run.cur?.id === id;
+    const refWait = (chaId, id) => (rfs.run?.chaId === chaId && rfs.run.q.includes(id)) || !!refLaterOf(chaId)?.ids.includes(id);
+    function refReq(e) {
+        const p = preset();
+        return {
+            base: joinTags(countTags([e.type]), dropTags(p.pos, AC_TEXTY), 'solo, standing, cowboy shot, looking at viewer, simple background, white background'),
+            neg: joinTags(removeTokens(p.neg, ['simple background', 'white background']), guardTags([e.type]), 'speech bubble, text, english text, japanese text, letters, sound effects, onomatopoeia, character name, character sheet', 'comic, multiple panels, panel borders'),
+            slots: [{ prompt: joinTags(acIdent(e, { key: 'base' })), uc: '', x: 0.5, y: 0.5, kind: 'char', type: e.type, name: e.name }],
+            w: 832, h: 1216, panels: 1, useCoords: false, preset: p.id,
+        };
+    }
+    function refPct() {
+        const c = rfs.run?.cur;
+        if (!c) return 0;
+        if (c.step >= 0 && c.steps) return Math.min(99, Math.round(65 + 34 * (c.step + 1) / c.steps));
+        const avg = rfs.times.length ? ilMid(rfs.times) : 20;
+        return Math.min(64, Math.round((Date.now() - c.at) / 1000 / Math.max(1, avg) * 64));
+    }
+    function refTick() {
+        const c = rfs.run?.cur;
+        if (!c || !ui.root) return;
+        const p = refPct();
+        for (const el of ui.root.querySelectorAll('[data-g]')) if (el.dataset.g === c.id) el.style.setProperty('--p', String(p));
+        for (const el of ui.root.querySelectorAll('[data-gt]')) if (el.dataset.gt === c.id) el.textContent = p + '%';
+    }
+    function refSay(chaId, t, bad = false) {
+        const v = st.view;
+        if (!v || v.chaId !== chaId) return;
+        const L = castLogOf(v);
+        L.ask = '';
+        const was = L.res;
+        castSay(L, null, t, was?.undo ?? null, bad);
+        if (was?.undo && L.res) L.res.carry = was.carry ?? was.t;
+    }
+    function refStart(chaId, ci, ids, force = false) {
+        if (instOld) return '';
+        ids = [...new Set(ids)];
+        const forced = force instanceof Set ? new Set(force) : new Set(force ? ids : []);
+        let run = rfs.run;
+        if (run && run.chaId !== chaId) {
+            if (!run.stop) {
+                if (!ids.length) return '';
+                let nx = refLaterOf(chaId);
+                if (!nx) rfs.later.push(nx = { chaId, ci, ids: [], force: new Set() });
+                nx.ci = ci;
+                for (const id of ids) if (!nx.ids.includes(id)) nx.ids.push(id);
+                for (const id of forced) nx.force.add(id);
+                render();
+                return 'later';
+            }
+            run = null;
+        }
+        if (run && !run.stop) {
+            const add = ids.filter(id => !run.q.includes(id) && run.cur?.id !== id);
+            for (const id of forced) run.force.add(id);
+            run.q.push(...add);
+            run.total += add.length;
+            render();
+            return 'add';
+        }
+        const nx = refLaterOf(chaId);
+        if (nx) {
+            rfs.later = rfs.later.filter(x => x !== nx);
+            ids = [...new Set([...nx.ids, ...ids])];
+            for (const id of nx.force) forced.add(id);
+        }
+        if (!ids.length) return '';
+        run = { chaId, ci, q: ids, total: ids.length, done: 0, cur: null, stop: false, force: forced };
+        run.halt = new Promise((resolve, reject) => { run.onStop = () => reject(stopError()); });
+        run.halt.catch(() => {});
+        rfs.run = run;
+        clearInterval(rfs.timer);
+        rfs.timer = setInterval(refTick, 300);
+        refQueue(run);
+        render();
+        return 'start';
+    }
+    function refQueue(run) {
+        void inQueue(() => refStep(run)).catch(error => { console.warn(LOG, 'ref step', error); refEnd(run); });
+    }
+    async function refStep(run) {
+        if (rfs.run !== run) return;
+        if (run.stop || await retired(true)) return refEnd(run);
+        if (rfs.run !== run) return;
+        const id = run.q.shift();
+        if (id == null) return refEnd(run);
+        let cast = await loadCast(run.chaId);
+        let e = cast.list.find(x => x.id === id);
+        const force = run.force.has(id);
+        if (!e || (!force && (!cast.refOn || e.ref))) { run.total = Math.max(run.done, run.total - 1); return refNext(run); }
+        const cur = run.cur = { id, name: refName(e), at: Date.now(), step: -1, steps: 28, stop: false };
+        cur.halt = new Promise((resolve, reject) => { cur.onStop = () => reject(stopError()); });
+        cur.halt.catch(() => {});
+        render();
+        try {
+            const body = naiBody(refReq(e), randSeed(), { ...st.set });
+            cur.steps = Math.max(1, Number(body.parameters?.steps) || 28);
+            const work = callNai(body, () => run.stop || cur.stop, ix => { cur.step = Math.max(cur.step, ix); });
+            work.catch(() => {});
+            let bytes = await Promise.race([work, run.halt, cur.halt]);
+            let ext = isWebp(bytes) ? 'webp' : 'png';
+            if (st.set.webp !== false && ext === 'png') {
+                const w = await Promise.race([toWebp(bytes), run.halt, cur.halt]);
+                if (w) { bytes = w; ext = 'webp'; }
+            }
+            if (await retired(true)) return refEnd(run);
+            const saving = Promise.resolve(api.saveAsset(bytes));
+            saving.catch(() => {});
+            const path = await Promise.race([saving, run.halt, cur.halt]);
+            if (run.stop || cur.stop) throw stopError();
+            const name = await refAttach(run.chaId, run.ci, path, ext);
+            cast = await loadCast(run.chaId);
+            e = cast.list.find(x => x.id === id);
+            if (run.stop || cur.stop || !e) throw stopError();
+            if (force || (!e.ref && !e.refNo)) {
+                refSet(e, { from: 'draw', name, path, ext });
+                await saveCast(run.chaId, cast);
+                refViewAsset(run.chaId, name, path);
+            }
+            rfs.times.push((Date.now() - cur.at) / 1000);
+            if (rfs.times.length > 10) rfs.times.shift();
+            run.done++;
+            refSay(run.chaId, `${cur.name} 레퍼런스를 다 그렸습니다`);
+        } catch (error) {
+            if (run.stop) return refEnd(run);
+            if (cur.stop || error?.isStop) { run.total = Math.max(run.done, run.total - 1); return refNext(run); }
+            console.warn(LOG, 'ref draw', error);
+            cast = await loadCast(run.chaId);
+            e = cast.list.find(x => x.id === id);
+            if (e) { e.refHold = 1; await saveCast(run.chaId, cast); }
+            refSay(run.chaId, `${cur.name} 레퍼런스를 그리지 못했습니다: ${String(error?.message || error).slice(0, 160)} · ${REF_AGAIN}`, true);
+            return refEnd(run);
+        }
+        return refNext(run);
+    }
+    function refNext(run) {
+        run.cur = null;
+        if (rfs.run !== run) return;
+        if (run.stop || !run.q.length) return refEnd(run);
+        refQueue(run);
+        render();
+    }
+    function refEnd(run) {
+        if (run) run.cur = null;
+        if (rfs.run === run) {
+            rfs.run = null;
+            clearInterval(rfs.timer);
+            rfs.timer = 0;
+            while (!instOld && rfs.later.length) {
+                const nx = rfs.later.shift();
+                if (!nx.ids.length) continue;
+                refStart(nx.chaId, nx.ci, nx.ids, nx.force);
+                if (rfs.run) return;
+            }
+        }
+        render();
+    }
+    function refStopOne(id, chaId) {
+        let hit = false;
+        for (const nx of rfs.later) {
+            if (chaId && nx.chaId !== chaId) continue;
+            const i = nx.ids.indexOf(id);
+            if (i >= 0) { nx.ids.splice(i, 1); nx.force.delete(id); hit = true; }
+        }
+        if (hit) rfs.later = rfs.later.filter(nx => nx.ids.length);
+        const run = rfs.run;
+        if (!run || (chaId && run.chaId !== chaId)) { if (hit) render(); return hit; }
+        const i = run.q.indexOf(id);
+        if (i >= 0) { run.q.splice(i, 1); run.total = Math.max(run.done, run.total - 1); render(); return true; }
+        if (run.cur?.id === id) { run.cur.stop = true; run.cur.onStop?.(); return true; }
+        if (hit) render();
+        return hit;
+    }
+    function refStopBot(chaId) {
+        const had = rfs.later.some(x => x.chaId === chaId);
+        if (had) rfs.later = rfs.later.filter(x => x.chaId !== chaId);
+        const was = rfs.run?.chaId === chaId && refStopAll();
+        if (had && !was) render();
+        return had || was;
+    }
+    function refStopAll() {
+        const run = rfs.run;
+        if (!run) return false;
+        run.stop = true;
+        run.q.length = 0;
+        run.onStop?.();
+        if (!run.cur) refEnd(run);
+        return true;
+    }
+    async function refAttach(chaId, ci, path, ext) {
+        let char = Number.isInteger(ci) ? await api.getCharacterFromIndex(ci) : null;
+        if (!char || char.chaId !== chaId) {
+            char = null;
+            for (let i = 0; ; i++) {
+                const c = await api.getCharacterFromIndex(i);
+                if (!c) break;
+                if (c.chaId === chaId) { char = c; ci = i; break; }
+            }
+        }
+        if (!char || char.type === 'group') throw new Error('봇을 찾지 못했습니다');
+        const name = REF_PRE + uid();
+        char.additionalAssets ??= [];
+        char.additionalAssets.push(ext ? [name, path, ext] : [name, path]);
+        await api.setCharacterToIndex(ci, char);
+        return name;
+    }
+    function refViewAsset(chaId, name, path) {
+        const v = st.view;
+        if (v?.chaId === chaId && !v.assets.some(a => a.name === name)) v.assets.push({ name, path, mine: true });
+    }
+    function refSet(e, { from, name, path, ext }) {
+        const old = e.ref;
+        e.ref = { on: true, from, name, path, ...(ext ? { ext } : {}), kind: old?.kind ?? 'char', pow: old?.pow ?? REF_POW };
+        if (old?.path) { const { prev, ...o } = old; e.ref.prev = o; }
+        delete e.refNo;
+        delete e.refHold;
+    }
+    function refUndo(e) {
+        const p = e.ref?.prev;
+        if (!p) return false;
+        const { prev, ...now } = e.ref;
+        e.ref = { ...p, on: e.ref.on, kind: e.ref.kind, pow: e.ref.pow, prev: now };
+        return true;
+    }
+    function refNew(chaId, ci, cast, ids0) {
+        try {
+            if (!cast?.refOn || !ids0) return;
+            const fresh = cast.list.filter(e => !ids0.has(e.id) && !e.ref && !e.refNo && !e.refHold);
+            if (!fresh.length) return;
+            const how = refStart(chaId, ci, fresh.map(e => e.id));
+            if (!how) return;
+            const tail = how === 'later' ? '다른 봇의 레퍼런스를 다 그린 뒤 그립니다' : fresh.length === 1 ? '레퍼런스를 저절로 그립니다' : '레퍼런스를 한 명씩 차례로 그립니다';
+            refSay(chaId, fresh.length === 1 ? `${josa(refName(fresh[0]), '이', '가')} 들어왔습니다 · ${tail}` : `새 인물 ${fresh.length}명이 들어왔습니다 · ${tail}`);
+        } catch (error) { console.warn(LOG, 'ref new', error); }
+    }
+    function refPrune(chaId) {
+        return inQueue(async () => {
+            try {
+                const cast = await loadCast(chaId);
+                const keep = new Set();
+                const mark = list => { for (const e of list ?? []) for (const r of [e?.ref, e?.ref?.prev]) if (r?.name) keep.add(String(r.name).toLowerCase()); };
+                mark(cast.list);
+                mark(ui.castLog?.res?.undo?.list);
+                mark(ui.castNote?.snap?.list);
+                let char = null, ci = -1;
+                for (let i = 0; ; i++) {
+                    const c = await api.getCharacterFromIndex(i);
+                    if (!c) break;
+                    if (c.chaId === chaId) { char = c; ci = i; break; }
+                }
+                if (!char || char.type === 'group' || !Array.isArray(char.additionalAssets)) return 0;
+                const now = Date.now(), gone = [];
+                char.additionalAssets = char.additionalAssets.filter(a => {
+                    const n = String(a?.[0] ?? '').toLowerCase();
+                    if (!isRefAsset(n) || keep.has(n)) return true;
+                    if (now - (parseInt(n.slice(REF_PRE.length, REF_PRE.length + 8), 36) || 0) < REF_FRESH) return true;
+                    gone.push(a);
+                    return false;
+                });
+                if (!gone.length) return 0;
+                await api.setCharacterToIndex(ci, char);
+                for (const a of gone) dropThumb(a[1]);
+                const v = st.view;
+                if (v?.chaId === chaId) v.assets = v.assets.filter(a => !gone.some(g => g[0] === a.name));
+                return gone.length;
+            } catch (error) {
+                console.warn(LOG, 'ref prune', error);
+                return 0;
+            }
+        });
+    }
+    async function refPutFile(v, e, file) {
+        const nm = refName(e);
+        try {
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            if (!isPng(bytes) && !isWebp(bytes) && !isJpeg(bytes)) throw new Error('PNG · WebP · JPEG 그림만 넣을 수 있습니다');
+            const ext = isWebp(bytes) ? 'webp' : isJpeg(bytes) ? 'jpeg' : 'png';
+            const path = await api.saveAsset(bytes);
+            const name = await inQueue(() => refAttach(v.chaId, v.ci, path, ext));
+            const cast = await loadCast(v.chaId);
+            const x = cast.list.find(y => y.id === e.id);
+            if (!x) return;
+            refStopOne(x.id, v.chaId);
+            refSet(x, { from: 'file', name, path, ext });
+            await saveCast(v.chaId, cast);
+            refViewAsset(v.chaId, name, path);
+            refSay(v.chaId, `${nm} 레퍼런스를 넣었습니다`);
+            void refPrune(v.chaId);
+        } catch (error) {
+            console.warn(LOG, 'ref file', error);
+            refSay(v.chaId, `${nm} 레퍼런스를 넣지 못했습니다: ${String(error?.message || error).slice(0, 160)}`, true);
+        }
+        render();
+    }
+    async function refPutAsset(v, e, a) {
+        const cast = await loadCast(v.chaId);
+        const x = cast.list.find(y => y.id === e.id);
+        if (!x) return;
+        refStopOne(x.id, v.chaId);
+        refSet(x, { from: 'asset', name: a.name, path: a.path });
+        await saveCast(v.chaId, cast);
+        refSay(v.chaId, `${refName(x)} 레퍼런스를 넣었습니다`);
+        void refPrune(v.chaId);
+        render();
+    }
+    function refRemove(v, e) {
+        refStopOne(e.id, v.chaId);
+        delete e.ref;
+        delete e.refHold;
+        e.refNo = 1;
+        castChanged();
+        refSay(v.chaId, `${refName(e)} 레퍼런스를 뺐습니다`);
+        setTimeout(() => void refPrune(v.chaId), 600);
+        renderNow();
+    }
+    function refDraw(v, e) {
+        delete e.refNo;
+        delete e.refHold;
+        castChanged();
+        refStart(v.chaId, v.ci, [e.id], true);
+        renderNow();
+    }
+    function refMasterFlip(v) {
+        const cast = v.cast;
+        cast.refOn = !cast.refOn;
+        if (cast.refOn) {
+            const empties = refEmpties(cast);
+            for (const e of empties) delete e.refHold;
+            void saveCast(v.chaId, cast);
+            const how = refStart(v.chaId, v.ci, empties.map(e => e.id));
+            refSay(v.chaId, !empties.length ? '레퍼런스를 켰습니다 · 모든 인물에게 레퍼런스가 있습니다'
+                : how === 'later' ? `레퍼런스를 켰습니다 · 다른 봇의 레퍼런스를 다 그린 뒤 ${empties.length}명을 그립니다`
+                : `레퍼런스를 켰습니다 · 레퍼런스가 없는 인물 ${empties.length}명을 한 명씩 차례로 그립니다`);
+        } else {
+            const was = refStopBot(v.chaId);
+            void saveCast(v.chaId, cast);
+            refSay(v.chaId, was ? '레퍼런스를 껐습니다 · 그리던 것도 멈췄습니다' : '레퍼런스를 껐습니다 · 넣어 둔 그림은 남아 있습니다');
+        }
+        renderNow();
+    }
+
+    function refMasterChip(v) {
+        const on = !!v.cast.refOn;
+        return h('button', { class: 'cl-chip rf-pr', type: 'button', 'aria-pressed': on ? 'true' : 'false', title: REF_TIP, onclick: () => refMasterFlip(v) },
+            h('i', { class: 'rf-pip', 'aria-hidden': 'true' }), '👤 레퍼런스');
+    }
+    function refRunBit(v) {
+        const run = rfs.run;
+        if (run?.chaId !== v.chaId || !run.cur) return null;
+        const c = run.cur, p = refPct();
+        return h('span', { class: 'rf-run' },
+            h('span', { class: 'rf-bar', 'data-g': c.id, style: `--p:${p}` }, h('i')),
+            h('span', { class: 'rf-run-t' }, `그리는 중 ${Math.min(run.total, run.done + 1)}/${run.total} · ${c.name} `, h('span', { 'data-gt': c.id }, p + '%')));
+    }
+    function refBarBits(v) {
+        const mine = rfs.run?.chaId === v.chaId || !!refLaterOf(v.chaId);
+        const stop = mine ? h('button', { class: 'cl-chip stop', type: 'button', onclick: () => { refStopBot(v.chaId); refSay(v.chaId, `레퍼런스 그리기를 모두 멈췄습니다 · ${REF_AGAIN}`); renderNow(); } }, '■ 모두 멈추기') : null;
+        return [refMasterChip(v), stop, h('span', { class: 'rf-sep', 'aria-hidden': 'true' })];
+    }
+    function refMenuFlip(ev, e) {
+        ev.stopPropagation();
+        ui.rfMenu = ui.rfMenu === e.id ? null : e.id;
+        if (ui.rfMenu) ui.rfMenuN = (ui.rfMenuN || 0) + 1;
+        renderNow();
+    }
+    function refAvatar(v, e, initial) {
+        const gen = refCur(v.chaId, e.id), wait = !gen && refWait(v.chaId, e.id);
+        const r = e.ref;
+        const av = h('span', {
+            class: 'cc-av' + (r?.path ? ' rf-has' : '') + (gen ? ' rf-gen' : wait ? ' rf-wait' : ''), 'aria-hidden': 'true',
+            ...(gen ? { 'data-g': e.id, style: `--p:${refPct()}` } : {}),
+        });
+        if (r?.path) add(av, h('img', { 'data-path': r.path, alt: '', class: !v.cast.refOn ? 'rf-dim' : null }));
+        else add(av, initial(e.name));
+        return av;
+    }
+    const refSheetOpen = (v, e, tab) => {
+        const match = refMatches(v, e);
+        ui.rfMenu = null;
+        ui.rfSheet = { id: e.id, tab: tab ?? (match.length ? 'match' : 'asset'), pick: null, top: 0, shown: false };
+        renderNow();
+    };
+    function refSheetClose() {
+        const u = ui.rfSheet?.pick?.url;
+        if (u) URL.revokeObjectURL(u);
+        ui.rfSheet = null;
+        rfIo?.disconnect();
+        rfIo = null;
+    }
+    let rfIo = null;
+    function refLazy(box) {
+        rfIo?.disconnect();
+        if (typeof IntersectionObserver !== 'function') {
+            box.querySelectorAll('img[data-lazy]').forEach(img => { img.dataset.path = img.dataset.lazy; });
+            loadThumbs();
+            return;
+        }
+        const io = rfIo = new IntersectionObserver((list, o) => {
+            for (const it of list) {
+                if (!it.isIntersecting) continue;
+                const img = it.target;
+                o.unobserve(img);
+                thumbUrl(img.dataset.lazy).then(url => { img.src = url; }).catch(() => { img.alt = '그림을 읽지 못했습니다'; });
+            }
+        }, { root: box, rootMargin: '400px 0px' });
+        requestAnimationFrame(() => { if (rfIo === io) box.querySelectorAll('img[data-lazy]').forEach(img => io.observe(img)); });
+    }
+    function refMatches(v, e) {
+        const words = [e.name, e.key, ...(Array.isArray(e.alias) ? e.alias : Array.isArray(e.aliases) ? e.aliases : [])].map(x => tidy(x).toLowerCase()).filter(x => x.length > 0);
+        return v.assets.filter(a => !a.mine && words.some(w => String(a.name).toLowerCase().includes(w)));
+    }
+    function refMenu(v, e, cls) {
+        const gen = refCur(v.chaId, e.id), wait = !gen && refWait(v.chaId, e.id), r = e.ref?.path ? e.ref : null, nm = refName(e);
+        const item = (label, small, fn, cls) => h('button', { type: 'button', class: cls ?? null, onclick: () => { ui.rfMenu = null; fn(); } }, label, h('small', null, small));
+        const menu = h('div', { class: 'menu rf-menu' + (cls ? ' ' + cls : ''), role: 'menu', onclick: ev => ev.stopPropagation() },
+            h('div', { class: 'menu-h' }, r ? `${nm} 레퍼런스 · ${REF_FROM[r.from] ?? REF_FROM.asset}` : `${nm} 레퍼런스 넣기`));
+        if (gen || wait) {
+            add(menu, item('⏹ 그리기 멈추기', gen ? '지금 그리는 중입니다' : '차례를 기다리는 중입니다', () => { refStopOne(e.id, v.chaId); refSay(v.chaId, `${nm} 그리기를 멈췄습니다`); renderNow(); }, 'del'));
+            return menu;
+        }
+        add(menu,
+            item('🗂 봇 에셋에서 고르기', '이름이 맞는 그림을 먼저 보여 줍니다', () => refSheetOpen(v, e)),
+            item('📁 내 파일 올리기', 'PNG · WebP · JPEG', () => refSheetOpen(v, e, 'file')),
+            item(r ? '🔁 다시 그리기' : '🎨 새로 그리기', '이 카드의 머리 · 몸 · 옷으로 정면 그림을 그립니다 · 삽화 한 장 값', () => refDraw(v, e)),
+            r?.prev ? item('↶ 이전 그림으로', '바꾸기 전 그림으로 되돌립니다', () => { if (refUndo(e)) { castChanged(); refSay(v.chaId, `${nm} 레퍼런스를 이전 그림으로 되돌렸습니다`); } renderNow(); }) : null,
+            r ? armButton(['✕ 레퍼런스 빼기', h('small', null, '그림은 봇 에셋에서 정리합니다')], '한 번 더 누르면 뺍니다', () => { ui.rfMenu = null; refRemove(v, e); }, 'del', 'rfdel:' + e.id + ':' + (ui.rfMenuN || 0)) : null);
+        return menu;
+    }
+    function refSec(v, e) {
+        const gen = refCur(v.chaId, e.id), wait = !gen && refWait(v.chaId, e.id), busy = gen || wait, r = e.ref?.path ? e.ref : null, nm = refName(e);
+        const th = h('button', { class: 'rf-th' + (r ? ' rf-has' : ''), type: 'button', title: '레퍼런스 메뉴', 'aria-label': `${nm} 레퍼런스 메뉴`, onclick: ev => refMenuFlip(ev, e) },
+            r ? [h('img', { class: 'rf-port', 'data-path': r.path, alt: '' }), h('span', { class: 'rf-from' }, REF_FROM[r.from] ?? REF_FROM.asset)]
+                : h('span', null, h('b', null, '＋'), '레퍼런스', h('br'), '넣기'),
+            gen ? h('span', { class: 'rf-busy' }, h('span', { 'data-gt': e.id }, refPct() + '%'), '그리는 중')
+                : wait ? h('span', { class: 'rf-busy' }, '차례', h('br'), '기다리는 중') : null);
+        let right;
+        if (busy) {
+            const run = rfs.run, here = run?.chaId === v.chaId && run.q.includes(e.id), ahead = here ? (run.cur ? 1 : 0) + run.q.indexOf(e.id) : 0;
+            right = h('div', { class: 'rf-r' },
+                h('div', { class: 'rf-r1' }, h('span', { class: 'rf-stt' }, gen ? '레퍼런스를 그리는 중입니다' : here ? `차례를 기다리는 중 · 앞에 ${ahead}명` : '다른 봇의 레퍼런스를 다 그린 뒤 그립니다')),
+                gen ? h('span', { class: 'rf-bar rf-wide', 'data-g': e.id, style: `--p:${refPct()}` }, h('i')) : null,
+                h('div', { class: 'rf-btns' }, h('button', { class: 'ix-btn sm warn', type: 'button', onclick: () => { refStopOne(e.id, v.chaId); refSay(v.chaId, `${nm} 그리기를 멈췄습니다`); renderNow(); } }, '⏹ 멈추기')));
+        } else if (!r) {
+            right = h('div', { class: 'rf-r' },
+                h('p', { class: 'ix-hint' }, '봇 에셋 · 내 파일에서 고르거나 이 카드로 새로 그립니다.'),
+                h('div', { class: 'rf-btns' },
+                    h('button', { class: 'ix-btn sm', type: 'button', onclick: () => refSheetOpen(v, e) }, '🗂 봇 에셋'),
+                    h('button', { class: 'ix-btn sm', type: 'button', onclick: () => refSheetOpen(v, e, 'file') }, '📁 내 파일'),
+                    h('button', { class: 'ix-btn sm main', type: 'button', onclick: () => refDraw(v, e) }, '🎨 새로 그리기')));
+        } else {
+            const pw = refPowOf(r.pow);
+            const val = h('span', { class: 'rf-val' }, `${pw}/10` + (pw === REF_POW ? ' · 기본' : ''));
+            right = h('div', { class: 'rf-r' },
+                seg([['char', '인물만'], ['both', '인물 + 그림체']], r.kind === 'both' ? 'both' : 'char', k => { e.ref.kind = k; castChanged(); renderNow(); }),
+                h('div', { class: 'rf-pow' }, '닮음 세기',
+                    h('input', {
+                        type: 'range', min: '1', max: '10', step: '1', value: String(pw), 'aria-label': '닮음 세기',
+                        oninput: ev => {
+                            e.ref.pow = refPowOf(ev.target.value);
+                            val.textContent = `${e.ref.pow}/10` + (e.ref.pow === REF_POW ? ' · 기본' : '');
+                            castChanged();
+                        },
+                    }), val));
+        }
+        return h('div', { class: 'cc-sec' },
+            h('h4', null, '레퍼런스', h('small', null, '삽화 · 만화에서 이 그림으로 얼굴과 옷을 맞춥니다')),
+            h('div', { class: 'rf-ref' }, th, right, ui.rfMenu === e.id ? refMenu(v, e, 'rf-at-th') : null));
+    }
+    function refSheet(v, HUES) {
+        const S = ui.rfSheet;
+        const n = v.cast.list.findIndex(x => x.id === S?.id);
+        if (n < 0) { refSheetClose(); return null; }
+        const e = v.cast.list[n], nm = refName(e), r = e.ref?.path ? e.ref : null;
+        const close = () => { refSheetClose(); renderNow(); };
+        const match = refMatches(v, e), others = v.assets.filter(a => !a.mine);
+        const pickA = a => { if (S.pick?.url) URL.revokeObjectURL(S.pick.url); S.pick = { from: 'asset', name: a.name, path: a.path }; renderNow(); };
+        const grid = list => list.length ? h('div', { class: 'rf-gr' }, list.map(a => h('button', {
+            class: 'rf-c' + (S.pick?.path === a.path ? ' rf-pick' : ''), type: 'button', title: a.name, onclick: () => pickA(a),
+        }, h('img', { 'data-lazy': a.path, alt: '' }), h('small', null, a.name))))
+            : h('div', { class: 'rf-drop' }, '이름이 맞는 봇 에셋이 없습니다.', h('br'), '「봇 에셋」 탭에서 고르거나, 내 파일을 올리거나, 카드의 「🎨 새로 그리기」로 그립니다.');
+        let body;
+        if (S.tab === 'file') {
+            const inp = h('input', {
+                type: 'file', accept: 'image/png,image/webp,image/jpeg', hidden: true, style: 'display:none',
+                onchange: ev => {
+                    const f = ev.target.files?.[0];
+                    if (!f) return;
+                    if (S.pick?.url) URL.revokeObjectURL(S.pick.url);
+                    S.pick = { file: f, url: URL.createObjectURL(f), fname: f.name };
+                    renderNow();
+                },
+            });
+            body = S.pick?.file
+                ? h('label', { class: 'rf-drop' }, inp, h('img', { class: 'rf-prev', src: S.pick.url, alt: '' }), h('b', null, S.pick.fname), '다른 파일을 고르려면 여기를 다시 누르세요')
+                : h('label', { class: 'rf-drop' }, inp, h('b', null, '📁 여기를 눌러 그림 파일 고르기'), 'PNG · WebP · JPEG 한 장 · 얼굴이 크게 나온 정면 그림이 가장 잘 맞습니다');
+        } else body = grid(S.tab === 'match' ? match : others);
+        const tabLb = (t, c) => c == null ? t : [t, h('span', { class: 'rf-n' }, String(c))];
+        const tabs = h('div', { class: 'cf-seg', role: 'tablist' }, [['match', tabLb(`${nm} 그림`, match.length)], ['asset', tabLb('봇 에셋', others.length)], ['file', tabLb('내 파일')]].map(([k, lb]) => h('button', {
+            type: 'button', class: S.tab === k ? 'sel' : '', role: 'tab', 'aria-selected': S.tab === k ? 'true' : 'false',
+            onclick: () => { S.tab = k; S.top = 0; renderNow(); },
+        }, lb)));
+        const pickName = S.pick?.file ? S.pick.fname : S.pick?.name;
+        const ok = () => {
+            const p = S.pick;
+            if (!p) return;
+            const f = p.file;
+            refSheetClose();
+            if (f) void refPutFile(v, e, f); else void refPutAsset(v, e, p);
+            renderNow();
+        };
+        const first = !S.shown;
+        S.shown = true;
+        const box = h('div', { class: 'rf-body', onscroll: ev => { S.top = ev.target.scrollTop; } }, body);
+        if (S.top) requestAnimationFrame(() => { box.scrollTop = S.top; });
+        refLazy(box);
+        return h('div', { class: 'rf-veil', onclick: close },
+            h('div', { class: 'rf-sheet' + (first ? ' rf-in' : ''), role: 'dialog', 'aria-label': `${nm} 레퍼런스`, onclick: ev => ev.stopPropagation() },
+                h('div', { class: 'rf-sh-hd' },
+                    h('span', { class: 'cc-av', 'aria-hidden': 'true', style: `--cc:${HUES[n % HUES.length]};width:28px;height:28px;font-size:.8rem` }, (nm.trim().charAt(0) || '?').toUpperCase()),
+                    h('b', null, `${nm} 레퍼런스 ${r ? '바꾸기' : '넣기'}`),
+                    h('button', { class: 'rf-sh-x', type: 'button', 'aria-label': '닫기', onclick: close }, '✕')),
+                tabs, box,
+                h('div', { class: 'rf-sh-ft' },
+                    h('span', { class: 'rf-sp' }, pickName ? ['고른 그림: ', h('b', null, pickName)] : '한 장을 고르세요',
+                        r ? [h('br'), '지금 그림은 넣은 뒤에도 카드의 「↶ 이전」으로 되찾을 수 있습니다'] : null),
+                    h('button', { class: 'ix-btn sm', type: 'button', onclick: close }, '닫기'),
+                    h('button', { class: 'ix-btn sm main', type: 'button', disabled: !S.pick, onclick: ok }, `${nm} 레퍼런스로 넣기`))));
+    }
+
 
     function acEnqueue(fn) {
         const p = queue.then(fn);
